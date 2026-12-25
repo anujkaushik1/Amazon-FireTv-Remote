@@ -73,10 +73,61 @@ struct FireTVCommand {
             player.close()
             if !ok { exit(1) }
 
+        case "recv":
+            // recv <host> [--port N] load <url> [kind] [mime] [title] | play | pause | toggle | seek <ms|+ms|-ms> | stop | status | watch [s]
+            guard rest.count >= 2 else { usage(); exit(2) }
+            var a = Array(rest.dropFirst())
+            let rport = takeOption(&a, "--port").flatMap(UInt16.init) ?? ReceiverPlayer.port
+            if !(await runReceiver(rest[0], rport, a)) { exit(1) }
+
         default:
             usage()
             exit(2)
         }
+    }
+
+    /// Connects to the Fire Remote Receiver, sends one command, and prints the events that follow.
+    static func runReceiver(_ host: String, _ port: UInt16, _ a: [String]) async -> Bool {
+        guard let op = a.first else { usage(); exit(2) }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let p = ReceiverPlayer(host: host, port: port) { e in
+            switch e {
+            case .status(let s):
+                print("+\(ms(since: t0)) status id=\(s.id) \(s.state.rawValue) pos=\(s.position) dur=\(s.duration)\(s.error.map { " err=\($0)" } ?? "")")
+            default:
+                print("+\(ms(since: t0)) \(e)")
+            }
+        }
+        defer { p.close() }
+        let r = await wait { p.connect(timeout: 2, $0) }
+        print("connect: \(text(r)) (\(ms(since: t0)))")
+        guard case .success = r else { return false }
+        var watch = 0.5
+        switch op {
+        case "load":
+            guard a.count > 1 else { usage(); exit(2) }
+            let url = a[1]
+            let kind = a.count > 2 ? a[2] : "video"
+            let mime = a.count > 3 ? a[3] : (kind == "image" ? "image/jpeg" : kind == "audio" ? "audio/mpeg" : "video/mp4")
+            let title = a.count > 4 ? a[4] : (URL(string: url)?.lastPathComponent ?? url)
+            p.load(id: Int(Date().timeIntervalSince1970) % 100_000, url: url, kind: kind, mimeType: mime, title: title)
+            watch = 4
+        case "play": p.play()
+        case "pause": p.pause()
+        case "toggle": p.toggle()
+        case "stop": p.stop()
+        case "status": p.requestStatus()
+        case "seek":
+            guard a.count > 1, let value = Int64(a[1]) else { usage(); exit(2) }
+            if a[1].hasPrefix("+") || a[1].hasPrefix("-") { p.seek(by: value) } else { p.seek(to: value) }
+        case "watch":
+            watch = a.count > 1 ? Double(a[1]) ?? 5 : 5
+        default:
+            usage()
+            exit(2)
+        }
+        try? await Task.sleep(for: .seconds(watch))
+        return true
     }
 
     /// Returns false when a call failed.
@@ -278,6 +329,9 @@ struct FireTVCommand {
                                         play a URL on the TV's media player, then poll its status
           castctl <host> <port> play|pause|stop|status|seek <ms>|volume <0..1>
                                         seek +ms or -ms moves relative to the position
+          recv <host> [--port 47101] load <url> [video|image|audio] [mime] [title]
+          recv <host> play|pause|toggle|stop|status|seek <ms|+ms|-ms>|watch [s]
+                                        drive the Fire Remote Receiver app and print its events
         Commands that need a token read --token or FIRETV_TOKEN.
         Cast commands use the WhisperLink port (Bonjour SRV port of _amzn-wplay._tcp)
         and read FIRETV_NAME and FIRETV_UUID for the phone identity.

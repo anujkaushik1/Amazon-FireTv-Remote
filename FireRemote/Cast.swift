@@ -134,7 +134,18 @@ extension Model {
     }
 
     func receiverEvent(_ e: ReceiverEvent) {
-        guard castViaReceiver, var info = cast, case .status(let s) = e, s.id == castLoadID else { return }
+        guard castViaReceiver, var info = cast else { return }
+        if case .closed = e {
+            // The TV dropped the connection mid-cast: ask again soon, which reconnects and brings a fresh status.
+            let job = castJob
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, job == self.castJob, self.castViaReceiver, self.active else { return }
+                self.receiver?.requestStatus()
+            }
+            return
+        }
+        guard case .status(let s) = e, s.id == castLoadID else { return }
         switch s.state {
         case .idle:
             // Stopped on the TV (Back key): end the cast here too.

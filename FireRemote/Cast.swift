@@ -56,6 +56,22 @@ extension Model {
         media.unpublishAll()
         let url = "http://\(ip):\(serverPort)" + media.publish(file: file, mimeType: mime)
 
+        // 1. The receiver app: video and photos on every Fire OS, status pushed by the TV.
+        let viaReceiver = await receiverReady(dev.host)
+        guard job == castJob else { return }
+        if viaReceiver, let r = receiver {
+            castPoll?.cancel()
+            castPoll = nil
+            castLoadID += 1
+            castViaReceiver = true
+            r.load(id: castLoadID, url: url, kind: isVideo ? "video" : "image", mimeType: mime, title: title)
+            cast = CastInfo(title: title, isVideo: isVideo, state: .preparing, position: 0, duration: 0, updatedAt: .now)
+            return
+        }
+        castViaReceiver = false
+        castBusy = "Sending to your TV…"
+
+        // 2. The TV's built-in player. Current Fire OS plays only audio there.
         var port = dev.castPort
         if port == nil { port = await refreshCastPort() }
         guard job == castJob else { return }
@@ -64,7 +80,7 @@ extension Model {
             return
         }
         var result = await sendMedia(url: url, mime: mime, title: title, host: dev.host, port: first)
-        if case .failure = result, job == castJob, let fresh = await refreshCastPort(), job == castJob {
+        if case .failure(let e) = result, e != .refused, job == castJob, let fresh = await refreshCastPort(), job == castJob {
             // The TV picks a new port when its service restarts: try once more on the current one.
             result = await sendMedia(url: url, mime: mime, title: title, host: dev.host, port: fresh)
         }
@@ -74,9 +90,68 @@ extension Model {
             cast = CastInfo(title: title, isVideo: isVideo, state: isVideo ? .preparing : .playing,
                             position: 0, duration: 0, updatedAt: .now)
             if isVideo { startCastPoll() }
+        case .failure(.refused):
+            castError = "Your TV's built-in player can't show \(isVideo ? "videos" : "photos"). Install Fire Remote Receiver on the TV, then try again."
         case .failure(let e):
             castError = "The TV did not take the \(isVideo ? "video" : "photo"): \(Self.message(e))."
         }
+    }
+
+    // MARK: Receiver app
+
+    func receiver(for host: String) -> ReceiverPlayer {
+        if let r = receiver, r.host == host { return r }
+        receiver?.close()
+        // Main-queue hops keep the events in order.
+        let r = ReceiverPlayer(host: host) { [weak self] e in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.receiverEvent(e) } }
+        }
+        receiver = r
+        return r
+    }
+
+    /// Connects to the receiver app. When it does not answer, asks the TV once to open it, then waits up to 3 s.
+    func receiverReady(_ host: String) async -> Bool {
+        let r = receiver(for: host)
+        if await Self.connect(r, timeout: 0.7) { return true }
+        guard receiverMissingHost != host, pairing == .ready, let link else { return false }
+        castBusy = "Starting the receiver on your TV…"
+        let opened: Result<HTTPResponse, FireTVError> = await withCheckedContinuation { c in
+            link.call("POST", "/v1/FireTV/app/" + ReceiverPlayer.package, nil, auth: true) { c.resume(returning: $0) }
+        }
+        if case .success(let resp) = opened, resp.ok {
+            for _ in 0..<12 {
+                try? await Task.sleep(for: .milliseconds(250))
+                if await Self.connect(r, timeout: 0.5) { return true }
+            }
+        }
+        receiverMissingHost = host
+        return false
+    }
+
+    nonisolated static func connect(_ r: ReceiverPlayer, timeout: Double) async -> Bool {
+        await withCheckedContinuation { c in r.connect(timeout: timeout) { res in c.resume(returning: (try? res.get()) != nil) } }
+    }
+
+    func receiverEvent(_ e: ReceiverEvent) {
+        guard castViaReceiver, var info = cast, case .status(let s) = e, s.id == castLoadID else { return }
+        switch s.state {
+        case .idle:
+            // Stopped on the TV (Back key): end the cast here too.
+            endCast()
+            return
+        case .error:
+            castError = "The TV could not play it" + (s.error.map { " (\($0))" } ?? "") + "."
+            info.state = .error
+        case .loading: info.state = .preparing
+        case .playing, .showing: info.state = .playing
+        case .paused: info.state = .paused
+        case .ended: info.state = .done
+        }
+        info.position = s.position
+        if s.duration > 0 { info.duration = s.duration }
+        info.updatedAt = .now
+        cast = info
     }
 
     private func sendMedia(url: String, mime: String, title: String, host: String, port: UInt16) async -> Result<Void, FireTVError> {
@@ -104,6 +179,8 @@ extension Model {
     /// Opens the cast connection early (while the user picks a file), and learns the current port.
     func warmCast() async {
         guard let dev = device else { return }
+        _ = try? media.start()
+        if receiverMissingHost != dev.host, await Self.connect(receiver(for: dev.host), timeout: 1) { return }
         if dev.castPort == nil { _ = await refreshCastPort() }
         guard let d = device, let port = d.castPort else { return }
         let key = d.host + ":" + String(port)
@@ -165,38 +242,59 @@ extension Model {
     }
 
     func castPlayPause() {
-        guard let player = castPlayer, var info = cast else { return }
+        guard var info = cast else { return }
+        let r = castViaReceiver ? receiver : nil
+        let player = castViaReceiver ? nil : castPlayer
+        guard r != nil || player != nil else { return }
         if info.state == .playing {
             info.position = info.livePosition
             info.state = .paused
-            player.pause { _ in }
+            if let r { r.pause() } else { player?.pause { _ in } }
         } else {
             info.state = .playing
-            player.play { _ in }
+            if let r { r.play() } else { player?.play { _ in } }
         }
         info.updatedAt = .now
         cast = info
     }
 
     func castSeek(to ms: Int64) {
-        guard let player = castPlayer, var info = cast else { return }
+        guard var info = cast else { return }
         let target = max(0, info.duration > 0 ? min(ms, info.duration) : ms)
+        if castViaReceiver, let r = receiver {
+            r.seek(to: target)
+        } else if let player = castPlayer {
+            player.seek(milliseconds: target, relative: false) { _ in }
+        } else {
+            return
+        }
         info.position = target
         info.updatedAt = .now
         cast = info
-        player.seek(milliseconds: target, relative: false) { _ in }
     }
 
     func castSkip(seconds: Int64) {
-        guard let info = cast else { return }
-        castSeek(to: info.livePosition + seconds * 1000)
+        guard var info = cast else { return }
+        guard castViaReceiver, let r = receiver else { castSeek(to: info.livePosition + seconds * 1000); return }
+        // The TV knows its exact position: move relative to it, and show the estimate until its status comes.
+        r.seek(by: seconds * 1000)
+        let p = info.livePosition + seconds * 1000
+        info.position = max(0, info.duration > 0 ? min(p, info.duration) : p)
+        info.updatedAt = .now
+        cast = info
     }
 
     func castStop() {
+        if castViaReceiver { receiver?.stop() } else { castPlayer?.stop { _ in } }
+        endCast()
+    }
+
+    /// Clears the cast state here; the TV side is already stopped or stops on its own.
+    func endCast() {
         castJob += 1
         castPoll?.cancel()
         castPoll = nil
-        castPlayer?.stop { _ in }
+        castViaReceiver = false
         cast = nil
         castBusy = nil
         media.unpublishAll()
@@ -209,7 +307,7 @@ extension Model {
                 UIApplication.shared.endBackgroundTask(castBackground)
                 castBackground = .invalid
             }
-            if cast?.isVideo == true { startCastPoll() }
+            if cast != nil, castViaReceiver { receiver?.requestStatus() } else if cast?.isVideo == true { startCastPoll() }
         } else {
             castPoll?.cancel()
             guard cast != nil, castBackground == .invalid else { return }
@@ -406,7 +504,13 @@ struct NowCasting: View {
     }
 
     private func headline(_ info: CastInfo) -> String {
-        guard info.isVideo else { return "Showing on your TV" }
+        guard info.isVideo else {
+            switch info.state {
+            case .preparing, .noMedia: return "Sending to your TV…"
+            case .error: return "The TV could not show this photo"
+            default: return "Showing on your TV"
+            }
+        }
         switch info.state {
         case .preparing, .noMedia: return "Starting on your TV…"
         case .seeking: return "Seeking…"

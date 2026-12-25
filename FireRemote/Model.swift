@@ -51,6 +51,13 @@ final class Model {
     @ObservationIgnored var castPoll: Task<Void, Never>?
     @ObservationIgnored var castJob = 0
     @ObservationIgnored var castBackground: UIBackgroundTaskIdentifier = .invalid
+    /// Connection to the Fire Remote Receiver app on the TV (plays video and photos on every Fire OS).
+    @ObservationIgnored var receiver: ReceiverPlayer?
+    /// The current cast plays on the receiver (status pushed), not on the built-in player (status polled).
+    @ObservationIgnored var castViaReceiver = false
+    @ObservationIgnored var castLoadID = 0
+    /// A TV where the receiver did not answer even after an open request: later casts skip the open.
+    @ObservationIgnored var receiverMissingHost: String?
     @ObservationIgnored private var token: String?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
@@ -105,7 +112,9 @@ final class Model {
                 let file = castDirectory.appendingPathComponent("selftest.mp4")
                 try? FileManager.default.createDirectory(at: castDirectory, withIntermediateDirectories: true)
                 try? Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) }).write(to: file)
+                let t0 = ContinuousClock.now
                 await self.castFile(file, mime: "video/mp4", title: "Selftest", isVideo: true)
+                print("SELFTEST cast sent via=\(self.castViaReceiver ? "receiver" : "builtin") in \(ContinuousClock.now - t0)")
                 try? await Task.sleep(for: .milliseconds(2500))
                 print("SELFTEST cast state=\(String(describing: self.cast?.state)) pos=\(self.cast?.livePosition ?? -1) dur=\(self.cast?.duration ?? -1) error=\(self.castError ?? "-")")
                 self.castSkip(seconds: 10)

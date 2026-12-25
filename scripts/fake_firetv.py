@@ -13,12 +13,16 @@ Simulates the remote API as decoded from the shipped app (not a real TV):
   :9090  WSS voice socket: counts binary PCM bytes
   :41951 WhisperLink media player (plain TCP): "POST /whisperlink" header handshake, then
          strict Thrift TBinaryProtocol calls of service SimplePlayer, pipelining
+  :47101 Fire Remote Receiver (with --receiver; docs/receiver-protocol.md): line JSON. A load
+         fetches the first 64 KiB of the URL, then plays a 120 s item (status every 1 s).
+         --receiver-cold starts it only after POST /v1/FireTV/app/<receiver package>.
 
 Each request is printed as one JSON line on stdout.
 Usage: fake_firetv.py [--cold] [--idle-close SECONDS] [--delay-ms N] [--host 127.0.0.1]
                       [--no-wl] [--wl-port 41951] [--wl-reject] [--wl-stall METHOD]
+                      [--receiver | --receiver-cold]
 """
-import argparse, base64, hashlib, json, os, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import argparse, base64, hashlib, json, os, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -95,6 +99,8 @@ class Api(BaseHTTPRequestHandler):
                     KB["visible"] = False
                 else:
                     KB["text"] = KB["text"][:-1]
+        if u.path == "/v1/FireTV/app/" + RECEIVER_PACKAGE:
+            RECEIVER_STARTED.set()
         if u.path == "/v1/FireTV" and q.get("action", "").startswith("__"):
             return self.reply(400, {"description": "unknown action"})
         return self.reply(200)
@@ -463,6 +469,141 @@ def serve_whisperlink(host, port, reject, stall):
         threading.Thread(target=client, args=(c, addr[1]), daemon=True).start()
 
 
+RECEIVER_PACKAGE = "com.anujkaushik1.fireremote.receiver"
+RECEIVER_STARTED = threading.Event()
+
+
+class Receiver:
+    """The fake receiver app: one player shared by every client, status broadcast to all."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.clients = []
+        self.id, self.state, self.pos, self.dur, self.err = 0, "idle", 0, 0, None
+        self.since = time.monotonic()
+
+    def position(self):
+        if self.state == "playing":
+            return min(self.dur, self.pos + int((time.monotonic() - self.since) * 1000))
+        return self.pos
+
+    def set(self, state, pos=None):
+        self.pos = self.position() if pos is None else max(0, min(pos, self.dur) if self.dur else pos)
+        self.state, self.since = state, time.monotonic()
+
+    def status(self):
+        o = {"ev": "status", "id": self.id, "state": self.state, "pos": self.position(), "dur": self.dur}
+        if self.err:
+            o["err"] = self.err
+        return o
+
+    def broadcast(self):
+        line = (json.dumps(self.status(), separators=(",", ":")) + "\n").encode()
+        for c in list(self.clients):
+            try:
+                c.sendall(line)
+            except OSError:
+                self.clients.remove(c)
+
+    def handle(self, m):
+        op = m.get("op")
+        with self.lock:
+            if op == "load":
+                self.id, self.err, self.dur = int(m.get("id") or 0), None, 0
+                self.set("loading", 0)
+                job = self.id
+                threading.Thread(target=self.fetch, args=(job, m), daemon=True).start()
+            elif op in ("play", "pause", "toggle") and self.state in ("playing", "paused"):
+                playing = op == "play" or (op == "toggle" and self.state == "paused")
+                self.set("playing" if playing else "paused")
+            elif op == "seek" and self.state in ("playing", "paused"):
+                self.set(self.state, int(m["ms"]) if "ms" in m else self.position() + int(m.get("by") or 0))
+            elif op == "stop":
+                self.err, self.dur = None, 0
+                self.set("idle", 0)
+            self.broadcast()
+
+    def fetch(self, job, m):
+        t0 = time.monotonic()
+        try:
+            req = urllib.request.Request(m["url"], headers={"Range": "bytes=0-65535"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                got = len(r.read())
+                code = r.status
+            log(event="rx-fetch", url=m["url"], status=code, bytes=got, ms=round((time.monotonic() - t0) * 1000, 1))
+            ok, err = True, None
+        except Exception as e:  # noqa: BLE001 - a fake: report every failure as a status error
+            log(event="rx-fetch-failed", url=m.get("url"), error=str(e))
+            ok, err = False, "fetch failed"
+        with self.lock:
+            if job != self.id or self.state != "loading":
+                return
+            if not ok:
+                self.err = err
+                self.set("error", 0)
+            elif m.get("kind") == "image":
+                self.set("showing", 0)
+            else:
+                self.dur = 120000
+                self.set("playing" if m.get("autoplay", True) else "paused", int(m.get("pos") or 0))
+            self.broadcast()
+
+    def ticker(self):
+        while True:
+            time.sleep(1)
+            with self.lock:
+                if self.state == "playing":
+                    if self.position() >= self.dur:
+                        self.set("ended", self.dur)
+                    self.broadcast()
+
+
+def serve_receiver(host, cold):
+    if cold:
+        RECEIVER_STARTED.wait()
+        time.sleep(0.3)  # app start
+    rx = Receiver()
+    threading.Thread(target=rx.ticker, daemon=True).start()
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, 47101))
+    srv.listen(8)
+    log(event="rx-listening", port=47101)
+
+    def client(c, peer):
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        with rx.lock:
+            rx.clients.append(c)
+            c.sendall(b'{"ev":"hello","v":1,"app":"fake","model":"FAKE"}\n')
+        buf = b""
+        try:
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                buf += d
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    try:
+                        m = json.loads(line)
+                    except ValueError:
+                        continue
+                    log(event="rx-op", peer=peer, t=round(time.monotonic(), 3), **{k: v for k, v in m.items() if k != "url"})
+                    rx.handle(m)
+                if len(buf) > 65536:
+                    break
+        except OSError:
+            pass
+        with rx.lock:
+            if c in rx.clients:
+                rx.clients.remove(c)
+        c.close()
+
+    while True:
+        c, addr = srv.accept()
+        threading.Thread(target=client, args=(c, addr[1]), daemon=True).start()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
@@ -473,7 +614,11 @@ def main():
     ap.add_argument("--wl-port", type=int, default=41951)
     ap.add_argument("--wl-reject", action="store_true", help="answer the WhisperLink handshake with 403")
     ap.add_argument("--wl-stall", default="", metavar="METHOD", help="stop answering on a connection from this Thrift method on")
+    ap.add_argument("--receiver", action="store_true", help="run the Fire Remote Receiver on :47101")
+    ap.add_argument("--receiver-cold", action="store_true", help="like --receiver, but start it on an open-app request")
     a = ap.parse_args()
+    if a.receiver or a.receiver_cold:
+        threading.Thread(target=serve_receiver, args=(a.host, a.receiver_cold), daemon=True).start()
     if not a.no_wl:
         threading.Thread(target=serve_whisperlink, args=(a.host, a.wl_port, a.wl_reject, a.wl_stall), daemon=True).start()
     directory = tempfile.mkdtemp(prefix="fake-firetv-")

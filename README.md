@@ -17,6 +17,8 @@ This project is not affiliated with Amazon. "Fire TV" is a trademark of Amazon.
 - Hold Home to open the quick settings menu on the TV.
 - Push-to-talk voice search: hold the orange microphone key and speak.
 - Keyboard: text that you type on the iPhone appears on the TV.
+- When you select a text field on the TV, the iPhone keyboard opens by itself.
+  It shows the text that is already in the field.
 - Apps: a grid of the apps on the TV. Tap an app to open it.
 - TV settings, live TV guide, sleep and wake.
 - Automatic discovery of Fire TV devices, or connection by IP address.
@@ -33,6 +35,8 @@ This project is not affiliated with Amazon. "Fire TV" is a trademark of Amazon.
   get a queue of old presses, so focus stops when you lift your finger.
 - Key presses older than 1.5 seconds are dropped, not replayed late.
 - If the TV closes the connection, the app opens a new one at once.
+- Slow requests (the app list and keyboard checks) use a second connection.
+  A key press never waits behind them.
 - Audio and network work never run on the main thread.
 
 ## Requirements

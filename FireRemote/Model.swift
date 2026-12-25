@@ -33,6 +33,7 @@ final class Model {
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
     @ObservationIgnored private var rediscovering = false
     @ObservationIgnored private var voice: VoiceStream?
+    @ObservationIgnored private var voiceEpoch = 0
     @ObservationIgnored private let mic = MicCapture()
     @ObservationIgnored let hardware = HardwareVolume()
     @ObservationIgnored private var active = true
@@ -75,6 +76,13 @@ final class Model {
             self.syncText(old: "hi", new: "hey")
             try? await Task.sleep(for: .milliseconds(800))
             print("SELFTEST link=\(self.linkState) apps=\(self.apps.count) pending=\(self.link?.pendingCount ?? -1)")
+            if d.bool(forKey: "selftest-voice") {
+                self.voiceDown()
+                print("SELFTEST voice listening=\(self.listening)")
+                try? await Task.sleep(for: .milliseconds(1500))
+                self.voiceUp()
+                print("SELFTEST voice stopped")
+            }
         }
     }
     #endif
@@ -260,22 +268,25 @@ final class Model {
         }
         hardware.deactivate()
         let stream = VoiceStream()
-        do {
-            try mic.start { stream.send($0) }
-        } catch {
-            if volumeButtons && active { hardware.activate() }
-            flash("The microphone is not available.")
-            return
-        }
         voice = stream
         listening = true
-        let host = dev.host, t = token, g = generation
+        voiceEpoch += 1
+        let ve = voiceEpoch
+        // Capture starts in the background; audio buffers in `stream` until the socket opens.
+        mic.start({ stream.send($0) }, failed: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.voiceEpoch == ve, self.listening else { return }
+                self.voiceUp()
+                self.flash("The microphone is not available.")
+            }
+        })
+        let host = dev.host, t = token
         link.voice(start: true) { [weak self] r in
             Task { @MainActor in
-                guard let self, g == self.generation else { return }
                 switch r {
                 case .success: stream.open(host: host, token: t)
                 case .failure(let e):
+                    guard let self, self.voiceEpoch == ve, self.listening else { return }
                     self.voiceUp()
                     self.flash("Voice did not start (\(Self.message(e))).")
                 }

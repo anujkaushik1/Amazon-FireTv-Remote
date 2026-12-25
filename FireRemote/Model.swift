@@ -3,6 +3,7 @@ import FireTVKit
 import Foundation
 import Observation
 import Security
+import UIKit
 
 enum Pairing: Equatable {
     case none, connecting, needsPIN, verifying, ready
@@ -39,6 +40,17 @@ final class Model {
     /// Last known TV keyboard state. The phone keyboard opens only when it turns visible.
     @ObservationIgnored private var tvKeyboardVisible = false
     @ObservationIgnored private var homeHeldAt: ContinuousClock.Instant?
+
+    // Cast state (functions in Cast.swift).
+    var cast: CastInfo?
+    var castBusy: String?
+    var castError: String?
+    @ObservationIgnored var castPlayerKey = ""
+    @ObservationIgnored var castPlayer: CastPlayer?
+    @ObservationIgnored let media = MediaServer()
+    @ObservationIgnored var castPoll: Task<Void, Never>?
+    @ObservationIgnored var castJob = 0
+    @ObservationIgnored var castBackground: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var token: String?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
@@ -47,7 +59,7 @@ final class Model {
     @ObservationIgnored private var voiceEpoch = 0
     @ObservationIgnored private let mic = MicCapture()
     @ObservationIgnored let hardware = HardwareVolume()
-    @ObservationIgnored private var active = true
+    @ObservationIgnored private(set) var active = true
 
     init() {
         let d = UserDefaults.standard
@@ -87,6 +99,23 @@ final class Model {
             self.syncText(old: "hi", new: "hey")
             try? await Task.sleep(for: .milliseconds(800))
             print("SELFTEST link=\(self.linkState) apps=\(self.apps.count) pending=\(self.link?.pendingCount ?? -1) keyboardRequest=\(self.keyboardRequest) seed=\(self.keyboardSeed)")
+            if let castPort = d.string(forKey: "selftest-castport").flatMap(UInt16.init), var dev = self.device {
+                dev.castPort = castPort
+                self.update(dev)
+                let file = castDirectory.appendingPathComponent("selftest.mp4")
+                try? FileManager.default.createDirectory(at: castDirectory, withIntermediateDirectories: true)
+                try? Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) }).write(to: file)
+                await self.castFile(file, mime: "video/mp4", title: "Selftest", isVideo: true)
+                try? await Task.sleep(for: .milliseconds(2500))
+                print("SELFTEST cast state=\(String(describing: self.cast?.state)) pos=\(self.cast?.livePosition ?? -1) dur=\(self.cast?.duration ?? -1) error=\(self.castError ?? "-")")
+                self.castSkip(seconds: 10)
+                self.castPlayPause()
+                try? await Task.sleep(for: .milliseconds(1500))
+                print("SELFTEST cast after skip+pause state=\(String(describing: self.cast?.state)) pos=\(self.cast?.livePosition ?? -1)")
+                try? await Task.sleep(for: .seconds(6))
+                self.castStop()
+                print("SELFTEST cast stopped")
+            }
             if d.bool(forKey: "selftest-voice") {
                 self.voiceDown()
                 print("SELFTEST voice listening=\(self.listening)")
@@ -300,6 +329,8 @@ final class Model {
             if let found, found.host != dev.host {
                 var d = dev
                 d.host = found.host
+                d.castPort = found.castPort ?? d.castPort
+                d.castSecurePort = found.castSecurePort ?? d.castSecurePort
                 self.device = d
                 if let data = try? JSONEncoder().encode(d) { UserDefaults.standard.set(data, forKey: "device") }
                 self.connect(d)
@@ -397,6 +428,14 @@ final class Model {
             link?.stop()
             aux?.stop()
         }
+        castScene(active: active)
+    }
+
+    /// Saves a changed device (new address or cast port).
+    func update(_ d: FireTVDevice) {
+        guard d.id == device?.id else { return }
+        device = d
+        if let data = try? JSONEncoder().encode(d) { UserDefaults.standard.set(data, forKey: "device") }
     }
 
     func flash(_ text: String) {

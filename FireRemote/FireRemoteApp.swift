@@ -21,13 +21,14 @@ struct FireRemoteApp: App {
 
 enum Sheet: Identifiable, Equatable {
     /// `keyboard` carries the text already in the TV's field (empty when opened by hand).
-    case connect, keyboard(String), apps, settings
+    case connect, keyboard(String), apps, settings, cast
     var id: Int {
         switch self {
         case .connect: 0
         case .keyboard: 1
         case .apps: 2
         case .settings: 3
+        case .cast: 4
         }
     }
 }
@@ -44,6 +45,7 @@ struct RootView: View {
                 case .keyboard(let seed): KeyboardSheet(seed: seed)
                 case .apps: AppsSheet()
                 case .settings: SettingsSheet(open: { sheet = $0 })
+                case .cast: CastSheet()
                 }
             }
             .onAppear { if model.device == nil || model.pairing != .ready { sheet = .connect } }
@@ -151,7 +153,7 @@ struct RemoteScreen: View {
             Button { open(.connect) } label: {
                 HStack(spacing: 8) {
                     Circle().fill(statusColor).frame(width: 9, height: 9)
-                    Text(model.device?.name ?? "Choose a Fire TV").font(.headline).lineLimit(1)
+                    Text(model.device?.name ?? "Choose a Fire TV").font(.headline).lineLimit(1).minimumScaleFactor(0.75)
                     Image(systemName: "chevron.down").font(.caption.weight(.bold)).foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 10)
@@ -159,6 +161,8 @@ struct RemoteScreen: View {
             }
             .buttonStyle(.plain)
             Spacer(minLength: 4)
+            headerButton(model.cast == nil ? "tv.and.mediabox" : "tv.and.mediabox.fill", "Cast photos and videos") { open(.cast) }
+                .foregroundStyle(model.cast == nil ? Color.primary : Color.orange)
             headerButton("square.grid.2x2.fill", "Apps") { open(.apps) }
             headerButton("keyboard", "Keyboard") { open(.keyboard("")) }
             headerButton("gearshape.fill", "Settings") { open(.settings) }
@@ -194,7 +198,7 @@ struct RemoteScreen: View {
 
     private func headerButton(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).frame(width: 40, height: 40)
+            Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).frame(width: 36, height: 40)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

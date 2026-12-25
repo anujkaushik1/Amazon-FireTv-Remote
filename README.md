@@ -21,6 +21,8 @@ This project is not affiliated with Amazon. "Fire TV" is a trademark of Amazon.
   It shows the text that is already in the field.
 - Apps: a grid of the apps on the TV. Tap an app to open it.
 - TV settings, live TV guide, sleep and wake.
+- Cast photos and videos from the iPhone to the TV, with play, pause, seek and skip.
+  Videos play from the original file with no conversion, so they start at once.
 - Automatic discovery of Fire TV devices, or connection by IP address.
 - If the TV gets a new IP address, the app finds it again.
 
@@ -38,6 +40,7 @@ This project is not affiliated with Amazon. "Fire TV" is a trademark of Amazon.
 - Slow requests (the app list and keyboard checks) use a second connection.
   A key press never waits behind them.
 - Audio and network work never run on the main thread.
+- Casting serves the file directly from the iPhone. The TV can seek to any point at once.
 
 ## Requirements
 
@@ -105,6 +108,12 @@ The `firetv` command does the same operations from a Mac. Use it to test the TV.
    .build/release/firetv bench 192.168.1.20
    ```
 
+6. Cast a video that a web server on your network serves (the port comes from `firetv discover`):
+
+   ```sh
+   .build/release/firetv cast 192.168.1.20 <cast-port> http://192.168.1.50:8000/video.mp4 video/mp4 Video
+   ```
+
 Run `firetv` with no arguments to see all commands.
 
 ## Tests
@@ -125,4 +134,6 @@ Run `firetv` with no arguments to see all commands.
 - The protocol comes from a study of how existing Fire TV remote apps work.
 - All functions pass tests against the fake Fire TV.
 - The functions are not yet tested on a real Fire TV. Some request formats can change after that test.
-- Casting photos and videos to the TV is not available yet.
+- Casting passes all tests against a fake receiver. It is not yet tested on a real Fire TV.
+  The cast protocol is in `docs/cast-protocol.md`.
+- Keep the app open while a video plays. iOS stops the file transfer soon after the app goes to the background.

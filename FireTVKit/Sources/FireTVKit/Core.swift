@@ -17,10 +17,16 @@ public struct FireTVDevice: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var name: String
     public var host: String
-    public init(id: String, name: String, host: String) {
+    /// The WhisperLink port (Bonjour SRV port of `_amzn-wplay._tcp`) used for casting. Nil when not discovered.
+    public var castPort: UInt16?
+    /// The WhisperLink TLS port (TXT key `sp`).
+    public var castSecurePort: UInt16?
+    public init(id: String, name: String, host: String, castPort: UInt16? = nil, castSecurePort: UInt16? = nil) {
         self.id = id
         self.name = name
         self.host = host
+        self.castPort = castPort
+        self.castSecurePort = castSecurePort
     }
 }
 

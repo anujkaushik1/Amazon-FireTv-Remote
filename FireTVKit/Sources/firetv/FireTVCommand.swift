@@ -63,11 +63,94 @@ struct FireTVCommand {
             let l = link(host, token)
             await run(command, l, host: host, token: token, voicePort: voicePort, tail)
 
+        case "cast", "castctl":
+            // cast <host> <port> <url> [mime] [title] | castctl <host> <port> <action> [arg]
+            guard rest.count >= 3, let castPort = UInt16(rest[1]) else { usage(); exit(2) }
+            let env = ProcessInfo.processInfo.environment
+            let uuid = env["FIRETV_UUID"] ?? UUID().uuidString
+            let player = CastPlayer(host: rest[0], port: castPort, deviceName: env["FIRETV_NAME"] ?? "firetv-cli", deviceUUID: uuid)
+            let ok = await runCast(command, player, Array(rest.dropFirst(2)))
+            player.close()
+            if !ok { exit(1) }
+
         default:
             usage()
             exit(2)
         }
     }
+
+    /// Returns false when a call failed.
+    static func runCast(_ command: String, _ p: CastPlayer, _ a: [String]) async -> Bool {
+        if command == "cast" {
+            let url = a[0]
+            let mime = a.count > 1 ? a[1] : "video/mp4"
+            let title = a.count > 2 ? a[2] : (URL(string: url)?.lastPathComponent ?? url)
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let r = await wait { p.setMedia(url: url, mimeType: mime, title: title, autoPlay: true, $0) }
+            print("setMediaSource: \(text(r)) (\(ms(since: t0)), incl. connect and handshake)")
+            guard case .success = r else { return false }
+            var ok = true
+            for _ in 0..<3 {
+                try? await Task.sleep(for: .seconds(1))
+                ok = await printStatus(p) && ok
+            }
+            return ok
+        }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let r: Result<Void, FireTVError>
+        switch a[0] {
+        case "play": r = await wait { p.play($0) }
+        case "pause": r = await wait { p.pause($0) }
+        case "stop": r = await wait { p.stop($0) }
+        case "status": return await printStatus(p)
+        case "seek":
+            // seek 5000 goes to 5 s; seek +5000 / -5000 moves by 5 s.
+            guard a.count > 1, let value = Int64(a[1]) else { usage(); exit(2) }
+            let relative = a[1].hasPrefix("+") || a[1].hasPrefix("-")
+            r = await wait { p.seek(milliseconds: value, relative: relative, $0) }
+        case "volume":
+            guard a.count > 1, let value = Double(a[1]) else { usage(); exit(2) }
+            r = await wait { p.setVolume(value, $0) }
+        default:
+            usage()
+            exit(2)
+        }
+        print("\(a.joined(separator: " ")): \(text(r)) (\(ms(since: t0)))")
+        if case .failure = r { return false }
+        return true
+    }
+
+    /// Sends getStatus, getPosition and getDuration together (pipelined) and prints the replies.
+    static func printStatus(_ p: CastPlayer) async -> Bool {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        async let status = wait { p.status($0) }
+        async let position = wait { p.position($0) }
+        async let duration = wait { p.duration($0) }
+        let (s, pos, dur) = await (status, position, duration)
+        let elapsed = ms(since: t0)
+        switch (s, pos, dur) {
+        case (.success, .success(let pos), .success(let dur)):
+            print("status: \(text(s)) position=\(pos) ms duration=\(dur) ms (\(elapsed))")
+            return true
+        default:
+            print("status: \(text(s)) position: \(text(pos)) duration: \(text(dur)) (\(elapsed))")
+            return false
+        }
+    }
+
+    static func wait<T: Sendable>(_ start: @Sendable (@escaping @Sendable (Result<T, FireTVError>) -> Void) -> Void) async -> Result<T, FireTVError> {
+        await withCheckedContinuation { c in start { c.resume(returning: $0) } }
+    }
+
+    static func text<T>(_ r: Result<T, FireTVError>) -> String {
+        switch r {
+        case .success(let s as CastStatus): "\(s.state) condition=\(s.condition) mute=\(s.mute) volume=\(s.volume)"
+        case .success(let v): v is Void ? "OK" : "\(v)"
+        case .failure(let e): "error \(e)"
+        }
+    }
+
+    static func ms(since t0: UInt64) -> String { String(format: "%.1f ms", Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6) }
 
     static func run(_ command: String, _ l: FireTVLink, host: String, token: String?, voicePort: UInt16, _ a: [String]) async {
         switch command {
@@ -190,7 +273,13 @@ struct FireTVCommand {
           voice <host> [seconds]        start voice, stream a test tone, stop
           raw <host> <METHOD> <path> [json]
           bench <host> [n] [action]     measure round-trip times
+          cast <host> <port> <url> [mime] [title]
+                                        play a URL on the TV's media player, then poll its status
+          castctl <host> <port> play|pause|stop|status|seek <ms>|volume <0..1>
+                                        seek +ms or -ms moves relative to the position
         Commands that need a token read --token or FIRETV_TOKEN.
+        Cast commands use the WhisperLink port (Bonjour SRV port of _amzn-wplay._tcp)
+        and read FIRETV_NAME and FIRETV_UUID for the phone identity.
         """)
     }
 }

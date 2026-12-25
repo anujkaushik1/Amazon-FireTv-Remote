@@ -73,6 +73,7 @@ private final class BrowseSession: @unchecked Sendable {
         let id = (txt["u"].flatMap { $0.isEmpty ? nil : $0 }) ?? serviceName
         guard !reported.contains(id), resolving[id] == nil else { return }
         let name = (txt["n"].flatMap { $0.isEmpty ? nil : $0 }) ?? serviceName
+        let securePort = txt["sp"].flatMap { UInt16($0) }.flatMap { $0 == 0 ? nil : $0 }
 
         // A UDP "connection" resolves the service to an address without sending any packet.
         let p = NWParameters.udp
@@ -85,8 +86,10 @@ private final class BrowseSession: @unchecked Sendable {
             guard let self else { return }
             switch s {
             case .ready, .waiting, .failed:
-                if let host = Self.address(c.currentPath?.remoteEndpoint), self.reported.insert(id).inserted {
-                    self.continuation.yield(.found(FireTVDevice(id: id, name: name, host: host)))
+                let endpoint = c.currentPath?.remoteEndpoint
+                if let host = Self.address(endpoint), self.reported.insert(id).inserted {
+                    self.continuation.yield(.found(FireTVDevice(id: id, name: name, host: host,
+                                                                castPort: Self.port(endpoint), castSecurePort: securePort)))
                 }
                 self.finish(id)
             case .cancelled:
@@ -100,6 +103,11 @@ private final class BrowseSession: @unchecked Sendable {
     }
 
     private func finish(_ id: String) { resolving.removeValue(forKey: id)?.cancel() }
+
+    static func port(_ endpoint: NWEndpoint?) -> UInt16? {
+        guard case .hostPort(_, let port)? = endpoint, port.rawValue != 0 else { return nil }
+        return port.rawValue
+    }
 
     static func address(_ endpoint: NWEndpoint?) -> String? {
         guard case .hostPort(let host, _)? = endpoint else { return nil }

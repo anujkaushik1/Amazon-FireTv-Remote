@@ -345,7 +345,10 @@ struct SettingsSheet: View {
                     LabeledContent("TV", value: model.device?.name ?? "None")
                     LabeledContent("Address", value: model.device?.host ?? "-")
                     Button("Choose another TV") { open(.connect) }
-                    Button("Pair again", role: .destructive) { model.unpair() }
+                    Button("Pair again", role: .destructive) {
+                        model.unpair()
+                        open(.connect)
+                    }
                 }
             }
             .navigationTitle("Settings")

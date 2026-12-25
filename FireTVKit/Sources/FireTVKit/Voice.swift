@@ -10,6 +10,7 @@ public final class VoiceStream: @unchecked Sendable {
     private var ready = false
     private var closed = false
     private var buffered: [Data] = []
+    private var onState: (@Sendable (Bool) -> Void)?
     private var bufferedBytes = 0
     private let maxBuffered = 16_000 * 2 * 10
 
@@ -27,6 +28,12 @@ public final class VoiceStream: @unchecked Sendable {
             p.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
             let c = NWConnection(to: .url(url), using: p)
             self.conn = c
+            self.onState = onState
+            // Covers a TLS or WebSocket handshake that never completes.
+            self.q.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.conn === c, !self.ready else { return }
+                self.fail(c)
+            }
             c.stateUpdateHandler = { [weak self] s in
                 guard let self else { return }
                 switch s {
@@ -39,11 +46,7 @@ public final class VoiceStream: @unchecked Sendable {
                     onState?(true)
                     if self.closed { self.finish(c) }
                 case .failed, .waiting:
-                    c.stateUpdateHandler = nil
-                    c.cancel()
-                    self.conn = nil
-                    self.ready = false
-                    onState?(false)
+                    self.fail(c)
                 default:
                     break
                 }
@@ -71,6 +74,20 @@ public final class VoiceStream: @unchecked Sendable {
             else if self.conn == nil { self.buffered.removeAll() }
             // A socket still opening flushes its buffer, then closes in the .ready handler.
         }
+    }
+
+    /// Ends a socket that failed to open or broke: drops buffered audio and refuses more.
+    private func fail(_ c: NWConnection) {
+        guard conn === c else { return }
+        c.stateUpdateHandler = nil
+        c.cancel()
+        conn = nil
+        ready = false
+        closed = true
+        buffered.removeAll()
+        bufferedBytes = 0
+        onState?(false)
+        onState = nil
     }
 
     private func write(_ data: Data, _ c: NWConnection) {

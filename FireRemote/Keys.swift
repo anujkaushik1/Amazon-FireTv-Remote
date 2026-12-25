@@ -8,6 +8,9 @@ final class KeyControl: UIView {
     var onDown: (() -> Void)?
     var onRepeat: (() -> Bool)?
     var onLong: (() -> Void)?
+    /// After release: `onLongUp` only if the long press fired, `onTap` only if it did not. `onUp` always.
+    var onLongUp: (() -> Void)?
+    var onTap: (() -> Void)?
     var onUp: (() -> Void)?
     var shape: KeyShape = .circle { didSet { applyColors() } }
     var tint = UIColor.white { didSet { icon.tintColor = tint; text.textColor = tint } }
@@ -16,6 +19,7 @@ final class KeyControl: UIView {
     private let icon = UIImageView()
     private let text = UILabel()
     private var isDown = false
+    private var longFired = false
     private var repeatTimer: Timer?
     private var longTimer: Timer?
     private let impact = UIImpactFeedbackGenerator(style: .light)
@@ -70,6 +74,7 @@ final class KeyControl: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard !isDown else { return }
         isDown = true
+        longFired = false
         onDown?()
         backgroundColor = pressedColor
         impact.impactOccurred(intensity: 0.75)
@@ -83,6 +88,7 @@ final class KeyControl: UIView {
             let t = Timer(timeInterval: 0.6, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.isDown else { return }
+                    self.longFired = true
                     self.heavy.impactOccurred()
                     self.onLong?()
                 }
@@ -122,11 +128,14 @@ final class KeyControl: UIView {
         longTimer = nil
         backgroundColor = restColor
         onUp?()
+        if longFired { onLongUp?() } else { onTap?() }
+        longFired = false
     }
 
     override func accessibilityActivate() -> Bool {
         onDown?()
         onUp?()
+        onTap?()
         return true
     }
 }
@@ -142,6 +151,8 @@ struct Key: UIViewRepresentable {
     var onDown: () -> Void
     var onRepeat: (() -> Bool)?
     var onLong: (() -> Void)?
+    var onLongUp: (() -> Void)?
+    var onTap: (() -> Void)?
     var onUp: (() -> Void)?
 
     func makeUIView(context: Context) -> KeyControl {
@@ -156,6 +167,8 @@ struct Key: UIViewRepresentable {
         v.onDown = onDown
         v.onRepeat = onRepeat
         v.onLong = onLong
+        v.onLongUp = onLongUp
+        v.onTap = onTap
         v.onUp = onUp
         v.accessibilityLabel = label
         if v.isUserInteractionEnabled != enabled {
@@ -250,8 +263,11 @@ final class TouchPadControl: UIView {
             onTap?()
             return
         }
-        // Flick: extra steps from the release speed.
-        guard axis != 0, let first = samples.first, let lastSample = samples.last, lastSample.1 - first.1 > 0.008 else { return }
+        // Flick: extra steps from the speed in the last 60 ms before the lift, lift point included.
+        // A finger that stopped before lifting gives no extra steps.
+        samples.append((t.location(in: self), t.timestamp))
+        let recent = samples.filter { t.timestamp - $0.1 <= 0.06 }
+        guard axis != 0, recent.count >= 2, let first = recent.first, let lastSample = recent.last, lastSample.1 - first.1 > 0.008 else { return }
         let dt = lastSample.1 - first.1
         let v = axis == 1 ? (lastSample.0.x - first.0.x) / dt : (lastSample.0.y - first.0.y) / dt
         let extra = min(Int(abs(v) / 900), 6)

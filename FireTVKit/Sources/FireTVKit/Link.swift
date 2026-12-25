@@ -36,7 +36,10 @@ public final class FireTVLink: @unchecked Sendable {
     private var lastWake: UInt64 = 0
     private var state: LinkState = .idle
     private var watchdog: DispatchWorkItem?
+    private var connectTimer: DispatchWorkItem?
+    private var idleClose: DispatchWorkItem?
     private var nextID: UInt64 = 0
+    private let linger: Double
 
     typealias Done = @Sendable (Result<HTTPResponse, FireTVError>) -> Void
 
@@ -47,21 +50,40 @@ public final class FireTVLink: @unchecked Sendable {
         let created: UInt64
         let maxAge: UInt64
         let done: Done?
+        var sent: UInt64 = 0
+        /// How long a written request may wait for its reply before the link counts as stalled.
+        var replyTimeout: UInt64 { maxAge <= FireTVLink.keyAge ? 2_500_000_000 : 8_000_000_000 }
+    }
+
+    /// Why a connection ended. Decides which unanswered requests are sent again.
+    enum DropReason {
+        /// The peer closed or reset the socket, or it never opened. Requests with no reply bytes
+        /// were most likely not run (the idle-close race), so they are sent once more.
+        case closed
+        /// No reply in time, or an unreadable reply. The TV may have run the requests: never resend.
+        case stalled
     }
 
     private static let keyAge: UInt64 = 1_500_000_000
     private static let callAge: UInt64 = 8_000_000_000
     private static let releaseAge: UInt64 = 10_000_000_000
 
-    public init(host: String, token: String?, apiPort: UInt16 = 8080, wakePort: UInt16 = 8009, onEvent: @escaping @Sendable (LinkEvent) -> Void) {
+    /// `linger`: for a link that is not started, how long the socket stays open after the last reply.
+    public init(host: String, token: String?, apiPort: UInt16 = 8080, wakePort: UInt16 = 8009, linger: Double = 0,
+                onEvent: @escaping @Sendable (LinkEvent) -> Void) {
         self.host = host
         self.token = token
         self.apiPort = apiPort
         self.wakePort = wakePort
+        self.linger = linger
         self.onEvent = onEvent
     }
 
-    deinit { conn?.cancel() }
+    deinit {
+        conn?.cancel()
+        // No closure holds the link any more, so its state is safe to read here.
+        for job in inflight + outbox { job.done?(.failure(.cancelled)) }
+    }
 
     // MARK: Public API (any thread)
 
@@ -77,8 +99,9 @@ public final class FireTVLink: @unchecked Sendable {
             if self.inflight.isEmpty && self.outbox.isEmpty {
                 self.teardown()
             } else {
-                self.q.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    guard let self, !self.active else { return }
+                // Strong capture: the link lives until its callbacks have run.
+                self.q.asyncAfter(deadline: .now() + 1.5) {
+                    guard !self.active else { return }
                     self.teardown()
                 }
             }
@@ -91,6 +114,11 @@ public final class FireTVLink: @unchecked Sendable {
     public var pendingCount: Int { pending.withLock { $0 } }
 
     public func press(_ key: RemoteKey) { enqueue("POST", "/v1/FireTV?action=" + key.rawValue, nil, auth: true, maxAge: Self.keyAge, cacheable: true) }
+
+    /// Deletes one character in the TV's text field. Same time limit as `type`, so one edit is never half applied.
+    public func deleteBackward() {
+        enqueue("POST", "/v1/FireTV?action=" + RemoteKey.backspace.rawValue, nil, auth: true, maxAge: Self.callAge, cacheable: true)
+    }
 
     /// A repeat tick for a held button. Sends nothing while an earlier request is unanswered,
     /// so the TV never runs presses after the finger lifts. Returns true when sent.
@@ -181,6 +209,8 @@ public final class FireTVLink: @unchecked Sendable {
     }
 
     private func add(_ method: String, _ target: String, _ body: Data?, auth: Bool, maxAge: UInt64, cacheable: Bool, done: Done?) {
+        idleClose?.cancel()
+        idleClose = nil
         if auth && token == nil {
             if let done { done(.failure(.unauthorized)) } else { onEvent(.unauthorized) }
             pending.withLock { $0 -= 1 }
@@ -205,6 +235,8 @@ public final class FireTVLink: @unchecked Sendable {
     }
 
     private func write(_ job: Job, _ c: NWConnection) {
+        var job = job
+        job.sent = Self.now()
         inflight.append(job)
         c.send(content: job.bytes, completion: .idempotent)
         if inflight.count == 1 { armWatchdog() }
@@ -231,8 +263,17 @@ public final class FireTVLink: @unchecked Sendable {
         conn = c
         ready = false
         rx.removeAll(keepingCapacity: true)
-        if state != .ready { setState(.connecting) }
+        // Only from idle: an unreachable link stays unreachable until it is ready again.
+        if state == .idle { setState(.connecting) }
         c.stateUpdateHandler = { [weak self] s in self?.connectionState(s, g) }
+        // TCP has its own 2 s timeout; this also covers a TLS handshake that never completes.
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, g == self.gen, !self.ready else { return }
+            self.drop(g, nil, .closed)
+        }
+        connectTimer?.cancel()
+        connectTimer = timer
+        q.asyncAfter(deadline: .now() + 3, execute: timer)
         c.start(queue: q)
     }
 
@@ -241,6 +282,8 @@ public final class FireTVLink: @unchecked Sendable {
         switch s {
         case .ready:
             guard let c = conn else { return }
+            connectTimer?.cancel()
+            connectTimer = nil
             ready = true
             readyAt = Self.now()
             setState(.ready)
@@ -252,7 +295,7 @@ public final class FireTVLink: @unchecked Sendable {
             }
             receive(c, g)
         case .waiting(let e), .failed(let e):
-            drop(g, e)
+            drop(g, e, .closed)
         default:
             break
         }
@@ -268,7 +311,7 @@ public final class FireTVLink: @unchecked Sendable {
             }
             if isComplete || error != nil {
                 if isComplete { self.parse(g, eof: true) }
-                self.drop(g, error)
+                self.drop(g, error, .closed)
                 return
             }
             self.receive(c, g)
@@ -280,10 +323,10 @@ public final class FireTVLink: @unchecked Sendable {
             switch HTTP.parse(rx, eof: eof) {
             case .need:
                 if inflight.isEmpty { watchdog?.cancel(); watchdog = nil }
-                if !active && inflight.isEmpty && outbox.isEmpty { teardown() }
+                if !active && inflight.isEmpty && outbox.isEmpty { closeWhenIdle() }
                 return
             case .malformed:
-                drop(g, nil)
+                drop(g, nil, .stalled)
                 return
             case .response(let r, let used):
                 rx.removeFirst(used)
@@ -293,29 +336,38 @@ public final class FireTVLink: @unchecked Sendable {
                 failures = 0
                 complete(job, .success(r))
                 if inflight.isEmpty { watchdog?.cancel(); watchdog = nil } else { armWatchdog() }
-                if r.closes { drop(g, nil); return }
+                if r.closes { drop(g, nil, .closed); return }
             }
         }
     }
 
-    private func drop(_ g: Int, _ error: NWError?) {
+    private func drop(_ g: Int, _ error: NWError?, _ reason: DropReason) {
         guard g == gen, let c = conn else { return }
         c.stateUpdateHandler = nil
         c.cancel()
         conn = nil
         ready = false
+        // Bytes of an unfinished reply mean the TV ran the first unanswered request.
+        let replyStarted = !rx.isEmpty
         rx.removeAll(keepingCapacity: true)
         watchdog?.cancel()
         watchdog = nil
+        connectTimer?.cancel()
+        connectTimer = nil
         let lived = readyAt == 0 ? 0 : Self.now() &- readyAt
         readyAt = 0
         let hadWork = !inflight.isEmpty || !outbox.isEmpty
         var again: [Job] = []
-        for var job in inflight {
-            job.tries += 1
-            if job.tries <= 2 { again.append(job) } else { complete(job, .failure(.unreachable)) }
-        }
+        let unanswered = inflight
         inflight.removeAll(keepingCapacity: true)
+        for (i, var job) in unanswered.enumerated() {
+            if reason == .closed && !(i == 0 && replyStarted) && job.tries == 0 {
+                job.tries = 1
+                again.append(job)
+            } else {
+                complete(job, .failure(reason == .stalled ? .timeout : .unreachable))
+            }
+        }
         outbox = again + outbox
         if !hadWork && lived > 2_000_000_000 { failures = 0 }
         failures += 1
@@ -347,10 +399,27 @@ public final class FireTVLink: @unchecked Sendable {
         let g = gen
         let work = DispatchWorkItem { [weak self] in
             guard let self, g == self.gen, self.inflight.first?.id == id else { return }
-            self.drop(g, nil)
+            self.drop(g, nil, .stalled)
         }
         watchdog = work
-        q.asyncAfter(deadline: .now() + 2.5, execute: work)
+        let deadline = first.sent &+ first.replyTimeout
+        let now = Self.now()
+        let wait = deadline > now ? deadline - now : 0
+        q.asyncAfter(deadline: .now() + .nanoseconds(Int(max(wait, 50_000_000))), execute: work)
+    }
+
+    /// An unstarted link closes after its work, at once or after `linger` seconds without new work.
+    private func closeWhenIdle() {
+        idleClose?.cancel()
+        idleClose = nil
+        guard linger > 0 else { teardown(); return }
+        let g = gen
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, g == self.gen, !self.active, self.inflight.isEmpty, self.outbox.isEmpty else { return }
+            self.teardown()
+        }
+        idleClose = work
+        q.asyncAfter(deadline: .now() + linger, execute: work)
     }
 
     private func teardown() {
@@ -362,6 +431,10 @@ public final class FireTVLink: @unchecked Sendable {
         rx.removeAll(keepingCapacity: true)
         watchdog?.cancel()
         watchdog = nil
+        connectTimer?.cancel()
+        connectTimer = nil
+        idleClose?.cancel()
+        idleClose = nil
         retry?.cancel()
         retry = nil
         let jobs = inflight + outbox

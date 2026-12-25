@@ -55,6 +55,9 @@ public struct HTTPResponse: Sendable, Equatable {
 enum HTTP {
     enum Parse { case need, malformed, response(HTTPResponse, Int) }
 
+    /// Largest reply body accepted. A larger declared size is treated as malformed (and never overflows).
+    static let maxBody = 16 << 20
+
     /// Parses one response from the start of `b`. `used` is the byte count consumed.
     static func parse(_ b: [UInt8], eof: Bool) -> Parse {
         guard let headEnd = find(b, [13, 10, 13, 10], from: 0) else {
@@ -80,7 +83,8 @@ enum HTTP {
             while true {
                 guard let lineEnd = find(b, [13, 10], from: i) else { return .need }
                 let sizeText = String(decoding: b[i..<lineEnd], as: UTF8.self).split(separator: ";").first.map(String.init) ?? ""
-                guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16), size >= 0 else { return .malformed }
+                guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16), size >= 0,
+                      size <= maxBody - body.count else { return .malformed }
                 i = lineEnd + 2
                 if size == 0 {
                     // Trailer section ends with an empty line.
@@ -90,18 +94,19 @@ enum HTTP {
                     guard let end = find(b, [13, 10, 13, 10], from: i) else { return .need }
                     return .response(HTTPResponse(status: status, headers: headers, body: body), end + 4)
                 }
-                guard b.count >= i + size + 2 else { return .need }
+                guard b.count - i >= size + 2 else { return .need }
                 body.append(contentsOf: b[i..<(i + size)])
                 i += size + 2
             }
         }
         if let lengthText = headers["content-length"] {
-            guard let length = Int(lengthText.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""), length >= 0 else { return .malformed }
-            guard b.count >= start + length else { return .need }
+            guard let length = Int(lengthText.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""),
+                  length >= 0, length <= maxBody else { return .malformed }
+            guard b.count - start >= length else { return .need }
             return .response(HTTPResponse(status: status, headers: headers, body: Array(b[start..<(start + length)])), start + length)
         }
         // No length: the body runs until the server closes the connection.
-        guard eof else { return .need }
+        guard eof else { return b.count - start > maxBody ? .malformed : .need }
         return .response(HTTPResponse(status: status, headers: headers.merging(["connection": "close"]) { a, _ in a }, body: Array(b[start...])), b.count)
     }
 

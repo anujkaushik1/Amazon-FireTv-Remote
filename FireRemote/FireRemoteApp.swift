@@ -53,7 +53,7 @@ struct RootView: View {
             }
             .onChange(of: model.pairing) { _, p in
                 if p == .ready, sheet == .connect { sheet = nil }
-                if p == .needsPIN, sheet == nil { sheet = .connect }
+                if p == .needsPIN || p == .connecting, sheet == nil { sheet = .connect }
             }
     }
 }
@@ -75,8 +75,8 @@ struct RemoteScreen: View {
                     Spacer()
                     Key(symbol: "house.fill", label: "Home", enabled: on,
                         onDown: { model.press(.home) },
-                        onLong: { model.hold(.home, .down) },
-                        onUp: { model.hold(.home, .up) })
+                        onLong: { model.homeLongBegan() },
+                        onLongUp: { model.homeLongEnded() })
                         .frame(width: 64, height: 64)
                     Spacer()
                     key("line.3.horizontal", "Menu", on) { model.press(.menu) }
@@ -163,7 +163,7 @@ struct RemoteScreen: View {
             headerButton("keyboard", "Keyboard") { open(.keyboard("")) }
             headerButton("gearshape.fill", "Settings") { open(.settings) }
             Key(symbol: "power", pointSize: 17, label: "Sleep. Hold to wake.", enabled: model.pairing == .ready,
-                onDown: { model.press(.sleep) }, onLong: { model.press(.wakeup) })
+                onDown: {}, onLong: { model.press(.wakeup) }, onTap: { model.press(.sleep) })
                 .frame(width: 40, height: 40)
         }
         .frame(height: 52)

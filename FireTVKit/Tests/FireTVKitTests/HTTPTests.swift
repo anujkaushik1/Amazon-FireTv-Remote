@@ -14,6 +14,15 @@ import Testing
         #expect(used == raw.count - 2)
     }
 
+    @Test func hugeSizesAreMalformedNotCrashes() {
+        let length = bytes("HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\nab")
+        guard case .malformed = HTTP.parse(length, eof: false) else { Issue.record("expected malformed length"); return }
+        let chunk = bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nab")
+        guard case .malformed = HTTP.parse(chunk, eof: false) else { Issue.record("expected malformed chunk"); return }
+        let overflowHex = bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffff\r\nab")
+        guard case .malformed = HTTP.parse(overflowHex, eof: false) else { Issue.record("expected malformed hex"); return }
+    }
+
     @Test func needsMoreBytes() {
         let raw = bytes("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
         guard case .need = HTTP.parse(raw, eof: false) else { Issue.record("expected need"); return }

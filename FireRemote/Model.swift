@@ -36,6 +36,9 @@ final class Model {
     /// Key presses on `link` never wait behind them (HTTP/1.1 answers in order).
     @ObservationIgnored private var aux: FireTVLink?
     @ObservationIgnored private var keyboardCheck: Task<Void, Never>?
+    /// Last known TV keyboard state. The phone keyboard opens only when it turns visible.
+    @ObservationIgnored private var tvKeyboardVisible = false
+    @ObservationIgnored private var homeHeldAt: ContinuousClock.Instant?
     @ObservationIgnored private var token: String?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
@@ -100,6 +103,20 @@ final class Model {
     func press(_ k: RemoteKey) { link?.press(k) }
     func tick(_ k: RemoteKey) -> Bool { link?.pressIfIdle(k) ?? false }
     func hold(_ k: RemoteKey, _ phase: KeyPhase) { link?.hold(k, phase) }
+
+    /// Home held: the TV gets keyDown now and keyUp at release, at least 0.8 s later, so it sees a long press.
+    func homeLongBegan() {
+        homeHeldAt = .now
+        link?.hold(.home, .down)
+    }
+
+    func homeLongEnded() {
+        let held = homeHeldAt.map { ContinuousClock.now - $0 } ?? .seconds(1)
+        homeHeldAt = nil
+        let l = link
+        if held >= .milliseconds(800) { l?.hold(.home, .up); return }
+        Task { try? await Task.sleep(for: .milliseconds(800) - held); l?.hold(.home, .up) }
+    }
     func playPause() { link?.playPause() }
     func scan(_ d: ScanDirection) { link?.scan(d) }
     func openApp(_ app: FireTVApp) { link?.openApp(app.id) }
@@ -114,25 +131,35 @@ final class Model {
             for delay in [450, 900] {
                 try? await Task.sleep(for: .milliseconds(delay))
                 guard let self, !Task.isCancelled, !self.keyboardOpen else { return }
-                if let text = await self.tvKeyboard() {
-                    guard !Task.isCancelled, !self.keyboardOpen else { return }
-                    self.keyboardSeed = text
-                    self.keyboardRequest += 1
-                    return
-                }
+                guard let probe = await self.keyboardProbe(), !Task.isCancelled else { continue }
+                let wasVisible = self.tvKeyboardVisible
+                self.tvKeyboardVisible = probe.visible
+                guard probe.visible else { continue }
+                // Already visible before (the user closed the phone keyboard): do not open it again.
+                guard !wasVisible, !self.keyboardOpen else { return }
+                self.keyboardSeed = probe.text
+                self.keyboardRequest += 1
+                return
             }
         }
     }
 
     /// The text in the TV's keyboard when the TV shows its keyboard, else nil.
     func tvKeyboard() async -> String? {
+        guard let probe = await keyboardProbe() else { return nil }
+        tvKeyboardVisible = probe.visible
+        return probe.visible ? probe.text : nil
+    }
+
+    /// The TV keyboard state, or nil when the TV did not answer usefully.
+    private func keyboardProbe() async -> (visible: Bool, text: String)? {
         guard let aux, pairing == .ready else { return nil }
         return await withCheckedContinuation { c in
             aux.keyboardState { r in
                 guard case .success(let resp) = r, let o = resp.json as? [String: Any] else { return c.resume(returning: nil) }
                 let state = (o["state"] as? String)?.lowercased()
                 let shown = state == "visible" || state == "shown" || (o["visible"] as? Bool) == true
-                c.resume(returning: shown ? (o["text"] as? String ?? "") : nil)
+                c.resume(returning: (shown, o["text"] as? String ?? ""))
             }
         }
     }
@@ -148,7 +175,7 @@ final class Model {
         let a = Array(old), b = Array(new)
         var p = 0
         while p < a.count && p < b.count && a[p] == b[p] { p += 1 }
-        for _ in 0..<(a.count - p) { link.press(.backspace) }
+        for _ in 0..<(a.count - p) { link.deleteBackward() }
         if p < b.count { link.type(String(b[p...])) }
     }
 
@@ -214,13 +241,18 @@ final class Model {
         link?.setToken(nil)
         aux?.setToken(nil)
         pairing = .needsPIN
+        requestPIN()
     }
 
     private func connect(_ dev: FireTVDevice) {
+        // A new generation: callbacks and events of the old links are ignored from here on.
+        generation += 1
         link?.stop()
         aux?.stop()
         keyboardCheck?.cancel()
-        aux = FireTVLink(host: dev.host, token: token) { _ in }  // connects on first use, never kept open
+        appsLoading = false
+        tvKeyboardVisible = false
+        aux = FireTVLink(host: dev.host, token: token, linger: 20) { _ in }  // opens on first use
         let g = generation
         let l = FireTVLink(host: dev.host, token: token) { [weak self] event in
             Task { @MainActor in
@@ -263,14 +295,16 @@ final class Model {
                 group.cancelAll()
                 return first
             }
-            guard g == self.generation else { return }
             self.rediscovering = false
+            guard g == self.generation else { return }
             if let found, found.host != dev.host {
                 var d = dev
                 d.host = found.host
                 self.device = d
                 if let data = try? JSONEncoder().encode(d) { UserDefaults.standard.set(data, forKey: "device") }
                 self.connect(d)
+                // A PIN request or check on the old address is lost: ask the TV again.
+                if self.pairing == .connecting || self.pairing == .verifying { self.requestPIN() }
             }
         }
     }

@@ -19,9 +19,17 @@ struct FireRemoteApp: App {
     }
 }
 
-enum Sheet: String, Identifiable {
-    case connect, keyboard, apps, settings
-    var id: String { rawValue }
+enum Sheet: Identifiable, Equatable {
+    /// `keyboard` carries the text already in the TV's field (empty when opened by hand).
+    case connect, keyboard(String), apps, settings
+    var id: Int {
+        switch self {
+        case .connect: 0
+        case .keyboard: 1
+        case .apps: 2
+        case .settings: 3
+        }
+    }
 }
 
 struct RootView: View {
@@ -33,12 +41,16 @@ struct RootView: View {
             .sheet(item: $sheet) { s in
                 switch s {
                 case .connect: ConnectFlow()
-                case .keyboard: KeyboardSheet()
+                case .keyboard(let seed): KeyboardSheet(seed: seed)
                 case .apps: AppsSheet()
                 case .settings: SettingsSheet(open: { sheet = $0 })
                 }
             }
             .onAppear { if model.device == nil || model.pairing != .ready { sheet = .connect } }
+            .onChange(of: model.keyboardRequest) { _, _ in
+                guard sheet == nil else { return }
+                sheet = .keyboard(model.keyboardSeed)
+            }
             .onChange(of: model.pairing) { _, p in
                 if p == .ready, sheet == .connect { sheet = nil }
                 if p == .needsPIN, sheet == nil { sheet = .connect }
@@ -82,7 +94,7 @@ struct RemoteScreen: View {
                             case .left: model.press(.left)
                             case .right: model.press(.right)
                             }
-                        }, onTap: { model.press(.select) })
+                        }, onTap: { model.select() })
                         .frame(width: w - 48, height: pad)
                     } else {
                         DPad(size: pad, enabled: on)
@@ -148,7 +160,7 @@ struct RemoteScreen: View {
             .buttonStyle(.plain)
             Spacer(minLength: 4)
             headerButton("square.grid.2x2.fill", "Apps") { open(.apps) }
-            headerButton("keyboard", "Keyboard") { open(.keyboard) }
+            headerButton("keyboard", "Keyboard") { open(.keyboard("")) }
             headerButton("gearshape.fill", "Settings") { open(.settings) }
             Key(symbol: "power", pointSize: 17, label: "Sleep. Hold to wake.", enabled: model.pairing == .ready,
                 onDown: { model.press(.sleep) }, onLong: { model.press(.wakeup) })
@@ -202,7 +214,7 @@ struct DPad: View {
             arrow(.down, "chevron.down").offset(y: size * 0.33)
             arrow(.left, "chevron.left").offset(x: -size * 0.33)
             arrow(.right, "chevron.right").offset(x: size * 0.33)
-            Key(title: "OK", pointSize: 22, label: "Select", enabled: enabled, onDown: { model.press(.select) })
+            Key(title: "OK", pointSize: 22, label: "Select", enabled: enabled, onDown: { model.select() })
                 .frame(width: size * 0.36, height: size * 0.36)
         }
         .frame(width: size, height: size)

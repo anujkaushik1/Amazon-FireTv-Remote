@@ -19,6 +19,10 @@ final class Model {
     private(set) var apps: [FireTVApp] = []
     private(set) var appsLoading = false
     private(set) var listening = false
+    /// Goes up by one each time the TV shows its keyboard after an OK press.
+    private(set) var keyboardRequest = 0
+    @ObservationIgnored private(set) var keyboardSeed = ""
+    @ObservationIgnored var keyboardOpen = false
     var touchpad: Bool { didSet { UserDefaults.standard.set(touchpad, forKey: "touchpad") } }
     var volumeButtons: Bool {
         didSet {
@@ -28,6 +32,10 @@ final class Model {
     }
 
     @ObservationIgnored private(set) var link: FireTVLink?
+    /// Second connection for slow or background requests (apps list, keyboard checks).
+    /// Key presses on `link` never wait behind them (HTTP/1.1 answers in order).
+    @ObservationIgnored private var aux: FireTVLink?
+    @ObservationIgnored private var keyboardCheck: Task<Void, Never>?
     @ObservationIgnored private var token: String?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
@@ -71,11 +79,11 @@ final class Model {
             if let pin { self.verify(pin) }
             while self.pairing == .verifying { try? await Task.sleep(for: .milliseconds(50)) }
             print("SELFTEST pairing=\(self.pairing)")
-            for k in keys { self.press(k) }
+            for k in keys { if k == .select { self.select() } else { self.press(k) } }
             self.syncText(old: "", new: "hi")
             self.syncText(old: "hi", new: "hey")
             try? await Task.sleep(for: .milliseconds(800))
-            print("SELFTEST link=\(self.linkState) apps=\(self.apps.count) pending=\(self.link?.pendingCount ?? -1)")
+            print("SELFTEST link=\(self.linkState) apps=\(self.apps.count) pending=\(self.link?.pendingCount ?? -1) keyboardRequest=\(self.keyboardRequest) seed=\(self.keyboardSeed)")
             if d.bool(forKey: "selftest-voice") {
                 self.voiceDown()
                 print("SELFTEST voice listening=\(self.listening)")
@@ -96,6 +104,38 @@ final class Model {
     func scan(_ d: ScanDirection) { link?.scan(d) }
     func openApp(_ app: FireTVApp) { link?.openApp(app.id) }
     func openSettings() { link?.openSettings() }
+
+    /// OK / select. If this focuses a text field, the TV shows its keyboard and the phone keyboard opens.
+    func select() {
+        link?.press(.select)
+        guard pairing == .ready, !keyboardOpen, aux != nil else { return }
+        keyboardCheck?.cancel()
+        keyboardCheck = Task { [weak self] in
+            for delay in [450, 900] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard let self, !Task.isCancelled, !self.keyboardOpen else { return }
+                if let text = await self.tvKeyboard() {
+                    guard !Task.isCancelled, !self.keyboardOpen else { return }
+                    self.keyboardSeed = text
+                    self.keyboardRequest += 1
+                    return
+                }
+            }
+        }
+    }
+
+    /// The text in the TV's keyboard when the TV shows its keyboard, else nil.
+    func tvKeyboard() async -> String? {
+        guard let aux, pairing == .ready else { return nil }
+        return await withCheckedContinuation { c in
+            aux.keyboardState { r in
+                guard case .success(let resp) = r, let o = resp.json as? [String: Any] else { return c.resume(returning: nil) }
+                let state = (o["state"] as? String)?.lowercased()
+                let shown = state == "visible" || state == "shown" || (o["visible"] as? Bool) == true
+                c.resume(returning: shown ? (o["text"] as? String ?? "") : nil)
+            }
+        }
+    }
 
     private func volumeStep(_ up: Bool) {
         guard pairing == .ready, let link else { return }
@@ -154,6 +194,7 @@ final class Model {
                 case .success(let t):
                     Keychain.set(t, for: dev.id)
                     self.token = t
+                    self.aux?.setToken(t)
                     self.pairing = .ready
                     self.loadApps()
                 case .failure(.unauthorized), .failure(.http), .failure(.badResponse):
@@ -171,11 +212,15 @@ final class Model {
         Keychain.delete(dev.id)
         token = nil
         link?.setToken(nil)
+        aux?.setToken(nil)
         pairing = .needsPIN
     }
 
     private func connect(_ dev: FireTVDevice) {
         link?.stop()
+        aux?.stop()
+        keyboardCheck?.cancel()
+        aux = FireTVLink(host: dev.host, token: token) { _ in }  // connects on first use, never kept open
         let g = generation
         let l = FireTVLink(host: dev.host, token: token) { [weak self] event in
             Task { @MainActor in
@@ -236,7 +281,7 @@ final class Model {
         guard let link, let dev = device, pairing == .ready, !appsLoading else { return }
         appsLoading = true
         let g = generation
-        link.apps { [weak self] r in
+        (aux ?? link).apps { [weak self] r in
             Task { @MainActor in
                 guard let self, g == self.generation else { return }
                 self.appsLoading = false
@@ -313,8 +358,10 @@ final class Model {
             if volumeButtons { hardware.activate() }
         } else {
             voiceUp()
+            keyboardCheck?.cancel()
             hardware.deactivate()
             link?.stop()
+            aux?.stop()
         }
     }
 

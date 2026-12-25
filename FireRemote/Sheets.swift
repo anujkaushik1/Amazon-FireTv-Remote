@@ -176,8 +176,13 @@ struct PINStep: View {
 struct KeyboardSheet: View {
     @Environment(Model.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @State private var text = ""
+    @State private var text: String
+    @State private var ignoreNext = false
+    @State private var asked = false
     @FocusState private var focused: Bool
+
+    /// `seed` is the text already in the TV's field, so edits here map to the right TV edits.
+    init(seed: String) { _text = State(initialValue: seed) }
 
     var body: some View {
         NavigationStack {
@@ -191,7 +196,10 @@ struct KeyboardSheet: View {
                     .textInputAutocapitalization(.never)
                     .submitLabel(.done)
                     .onSubmit { dismiss() }
-                    .onChange(of: text) { old, new in model.syncText(old: old, new: new) }
+                    .onChange(of: text) { old, new in
+                        if ignoreNext { ignoreNext = false; return }
+                        model.syncText(old: old, new: new)
+                    }
                 HStack {
                     Button("Clear") { text = "" }.disabled(text.isEmpty)
                     Spacer()
@@ -207,7 +215,16 @@ struct KeyboardSheet: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
         .presentationDetents([.height(250), .medium])
-        .onAppear { focused = true }
+        .onAppear { model.keyboardOpen = true; focused = true }
+        .onDisappear { model.keyboardOpen = false }
+        .task {
+            // Opened by hand: copy the TV field's text if it answers before the first keystroke.
+            guard !asked, text.isEmpty else { return }
+            asked = true
+            guard let t = await model.tvKeyboard(), !t.isEmpty, text.isEmpty else { return }
+            ignoreNext = true
+            text = t
+        }
     }
 }
 

@@ -23,6 +23,7 @@ API_KEY = "0987654321"
 TOKEN = "tok-fake-123"
 PIN = "1234"
 LOCK = threading.Lock()
+KB = {"visible": False, "text": "star"}  # the TV keyboard opens on "select", with text already in the field
 
 
 def log(**kw):
@@ -63,7 +64,8 @@ class Api(BaseHTTPRequestHandler):
             body = json.loads(raw) if raw else {}
         except ValueError:
             body = {"_invalid": raw.decode(errors="replace")}
-        log(method=method, path=u.path, query=q, body=body, token=self.headers.get("x-client-token"))
+        log(method=method, path=u.path, query=q, body=body, token=self.headers.get("x-client-token"),
+            t=round(time.monotonic(), 3), peer=self.client_address[1])
         if self.headers.get("x-api-key") != API_KEY:
             return self.reply(403, {"description": "bad api key"})
         if u.path == "/v1/FireTV/pin/display":
@@ -77,7 +79,19 @@ class Api(BaseHTTPRequestHandler):
             return self.reply(200, [{"appId": "com.netflix.ninja", "name": "Netflix", "iconArtSmallUri": ""},
                                     {"appId": "com.amazon.avod", "name": "Prime Video", "iconArtSmallUri": ""}])
         if u.path == "/v1/FireTV/keyboard":
-            return self.reply(200, {"state": "visible", "visible": True, "text": ""})
+            with LOCK:
+                return self.reply(200, {"state": "VISIBLE" if KB["visible"] else "HIDDEN", "text": KB["text"]})
+        if u.path == "/v1/FireTV/text":
+            with LOCK:
+                KB["text"] += body.get("text", "")
+        if u.path == "/v1/FireTV" and q.get("action") in ("select", "backspace", "back"):
+            with LOCK:
+                if q["action"] == "select":
+                    KB["visible"] = True
+                elif q["action"] == "back":
+                    KB["visible"] = False
+                else:
+                    KB["text"] = KB["text"][:-1]
         if u.path == "/v1/FireTV" and q.get("action", "").startswith("__"):
             return self.reply(400, {"description": "unknown action"})
         return self.reply(200)

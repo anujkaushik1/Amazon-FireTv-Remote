@@ -76,7 +76,7 @@ final class Model {
             device = dev
             token = Keychain.get(dev.id)
             if let cached = d.data(forKey: "apps." + dev.id), let list = try? JSONDecoder().decode([CachedApp].self, from: cached) {
-                apps = list.map { FireTVApp(id: $0.id, name: $0.name, iconURL: $0.icon) }
+                apps = list.map { FireTVApp(id: $0.id, name: $0.name, iconURL: $0.icon, installed: $0.installed ?? true) }
             }
             connect(dev)
             pairing = token == nil ? .needsPIN : .ready
@@ -362,7 +362,7 @@ final class Model {
                 switch r {
                 case .success(let list):
                     self.apps = list
-                    let cached = list.map { CachedApp(id: $0.id, name: $0.name, icon: $0.iconURL) }
+                    let cached = list.map { CachedApp(id: $0.id, name: $0.name, icon: $0.iconURL, installed: $0.installed) }
                     if let data = try? JSONEncoder().encode(cached) { UserDefaults.standard.set(data, forKey: "apps." + dev.id) }
                 case .failure(let e):
                     self.flash("Could not load apps (\(Self.message(e))).")
@@ -473,6 +473,7 @@ private struct CachedApp: Codable {
     let id: String
     let name: String
     let icon: URL?
+    let installed: Bool?
 }
 
 enum Keychain {

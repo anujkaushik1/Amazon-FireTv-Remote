@@ -88,5 +88,15 @@ import Testing
         #expect(apps.map(\.id) == ["com.netflix.ninja", "b"])
         #expect(apps[0].iconURL?.absoluteString == "https://x/y.png")
         #expect(apps[1].name == "B")
+        #expect(apps.allSatisfy { $0.installed })
+    }
+
+    /// The shape a real Fire TV sent (2026-12-25): a top-level array, suggested apps marked not installed.
+    @Test func realTVAppsList() throws {
+        let text = #"[{"appId":"com.netflix.ninja","iconArtSmallUri":"https://m.media-amazon.com/a.png","isInstalled":false,"name":"Netflix"},{"appId":"com.amazon.firetv.youtube","iconArtSmallUri":"https://m.media-amazon.com/b.png","isInstalled":true,"name":"YouTube"},{"appId":"com.amazon.cloud9","iconArtSmallUri":"https://m.media-amazon.com/c.png","isInstalled":true,"name":"Amazon Silk - Web Browser"}]"#
+        let apps = parseApps(try JSONSerialization.jsonObject(with: Data(text.utf8)))
+        #expect(apps.map(\.id) == ["com.amazon.firetv.youtube", "com.amazon.cloud9", "com.netflix.ninja"])
+        #expect(apps.map(\.installed) == [true, true, false])
+        #expect(apps[0].iconURL?.absoluteString == "https://m.media-amazon.com/b.png")
     }
 }

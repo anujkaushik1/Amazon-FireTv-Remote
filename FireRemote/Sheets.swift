@@ -244,21 +244,16 @@ struct AppsSheet: View {
                 }
                 .padding(.horizontal)
                 .padding(.top, 8)
-                LazyVGrid(columns: columns, spacing: 16) {
-                    ForEach(model.apps) { app in
-                        Button {
-                            model.openApp(app)
-                            dismiss()
-                        } label: {
-                            VStack(spacing: 6) {
-                                AppIcon(app: app).frame(height: 62)
-                                Text(app.name).font(.caption).lineLimit(1).foregroundStyle(.primary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
+                grid(model.apps.filter(\.installed))
+                let suggested = model.apps.filter { !$0.installed }
+                if !suggested.isEmpty {
+                    Text("Suggested by your TV (not installed)")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal)
+                    grid(suggested).opacity(0.6)
                 }
-                .padding()
                 if model.apps.isEmpty {
                     if model.appsLoading { ProgressView().padding(40) } else {
                         Text("No apps yet. Pull down to load them from the TV.").foregroundStyle(.secondary).padding(40)
@@ -271,6 +266,24 @@ struct AppsSheet: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
         .onAppear { model.loadApps() }
+    }
+
+    private func grid(_ apps: [FireTVApp]) -> some View {
+        LazyVGrid(columns: columns, spacing: 16) {
+            ForEach(apps) { app in
+                Button {
+                    model.openApp(app)
+                    dismiss()
+                } label: {
+                    VStack(spacing: 6) {
+                        AppIcon(app: app).frame(height: 62)
+                        Text(app.name).font(.caption).lineLimit(1).foregroundStyle(.primary)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding()
     }
 
     private func quick(_ symbol: String, _ title: String, _ action: @escaping () -> Void) -> some View {

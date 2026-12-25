@@ -34,10 +34,13 @@ public struct FireTVApp: Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
     public let iconURL: URL?
-    public init(id: String, name: String, iconURL: URL?) {
+    /// False for an app the TV only suggests (`"isInstalled":false`); opening it shows its store page.
+    public let installed: Bool
+    public init(id: String, name: String, iconURL: URL?, installed: Bool = true) {
         self.id = id
         self.name = name
         self.iconURL = iconURL
+        self.installed = installed
     }
 }
 
@@ -174,7 +177,9 @@ enum HTTP {
     static func escape(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s }
 }
 
-/// Parses the `/v1/FireTV/apps` reply. Accepts a top-level array or an object that holds one.
+/// Parses the `/v1/FireTV/apps` reply. A real TV sends a top-level array of
+/// `{"appId","name","iconArtSmallUri","isInstalled"}`; an object that holds the array is also accepted.
+/// Installed apps come first, each group in the TV's order.
 public func parseApps(_ json: Any?) -> [FireTVApp] {
     var list: [Any] = []
     if let a = json as? [Any] {
@@ -192,7 +197,8 @@ public func parseApps(_ json: Any?) -> [FireTVApp] {
         guard let id, !id.isEmpty, seen.insert(id).inserted else { continue }
         let name = (o["name"] ?? o["title"] ?? o["appName"] ?? o["label"]) as? String ?? id
         let icon = (o["iconArtSmallUri"] ?? o["iconArtSmallURI"] ?? o["iconUri"] ?? o["iconUrl"] ?? o["icon"]) as? String
-        out.append(FireTVApp(id: id, name: name, iconURL: icon.flatMap(URL.init(string:))))
+        let installed = (o["isInstalled"] as? Bool) ?? true
+        out.append(FireTVApp(id: id, name: name, iconURL: icon.flatMap(URL.init(string:)), installed: installed))
     }
-    return out
+    return out.filter(\.installed) + out.filter { !$0.installed }
 }

@@ -57,6 +57,9 @@ private let statusBody: [UInt8] =
             [0x80, 1, 0, 1] + str("seek") + [0, 0, 0, 0] + [0x08, 0, 1, 0, 0, 0, 1] + [0x0A, 0, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xEC, 0x78] + [0])
         #expect([UInt8](Thrift.setVolume(0.5)) ==
             [0x80, 1, 0, 1] + str("setVolume") + [0, 0, 0, 0] + [0x04, 0, 1, 0x3F, 0xE0, 0, 0, 0, 0, 0, 0] + [0])
+
+        #expect(Thrift.isMimeTypeSupported("video/mp4").map { [UInt8]($0) } ==
+            [0x80, 1, 0, 1] + str("isMimeTypeSupported") + [0, 0, 0, 0] + [0x0B, 0, 1] + str("video/mp4") + [0])
     }
 
     @Test func handshakeText() {
@@ -124,6 +127,19 @@ private let statusBody: [UInt8] =
         // TApplicationException { 1:string message, 2:i32 type }
         let app = message("getStatus", type: 3, [0x0B, 0, 1] + str("unknown method") + [0x08, 0, 2] + be32(1) + [0])
         #expect(Thrift.reply(app, name: nStatus, kind: .status) == .reply(.exception, app.count))
+    }
+
+    @Test func boolReply() {
+        let yes = message("isMimeTypeSupported", [0x02, 0, 0, 1, 0])
+        #expect(Thrift.reply(yes, name: Thrift.nIsMimeTypeSupported, kind: .bool) == .reply(.bool(true), yes.count))
+        let no = message("isMimeTypeSupported", [0x02, 0, 0, 0, 0])
+        #expect(Thrift.reply(no, name: Thrift.nIsMimeTypeSupported, kind: .bool) == .reply(.bool(false), no.count))
+    }
+
+    /// A real Fire TV leaves `mute` and `volume` out of the status.
+    @Test func statusWithoutMuteAndVolume() {
+        let b = message("getStatus", [0x0C, 0, 0, 0x08, 0, 1] + be32(7) + [0x08, 0, 2] + be32(0) + [0, 0])
+        #expect(Thrift.reply(b, name: Thrift.nGetStatus, kind: .status) == .reply(.status(CastStatus(state: .error, condition: 0)), b.count))
     }
 
     @Test func missingResult() {
@@ -336,6 +352,22 @@ private func run(_ calls: [(@escaping @Sendable () -> Void) -> Void]) async {
         let played = Box<Result<Void, FireTVError>?>(nil)
         await run([{ done in p.play { played.value = $0; done() }; p.close() }])
         guard case .failure(.cancelled)? = played.value else { Issue.record("expected cancelled, got \(String(describing: played.value))"); return }
+    }
+
+    @Test func playerExceptionIsRefused() async throws {
+        let call = Thrift.isMimeTypeSupported("video/mp4")!.count
+        let ex = message("isMimeTypeSupported", [0x0C, 0, 1, 0x0B, 0, 2] + str("Requires ACCESS_HDMI_SERVICE_ADVANCED permission") + [0, 0])
+        let yes = message("isMimeTypeSupported", [0x02, 0, 0, 1, 0])
+        let peer = try Peer(status: "200 OK", steps: [.init(after: call, send: ex), .init(after: call, send: yes)])
+        let port = await peer.start()
+        defer { peer.stop() }
+        let p = CastPlayer(host: "127.0.0.1", port: port, deviceName: "T", deviceUUID: "U")
+        let first = Box<Result<Bool, FireTVError>?>(nil)
+        let second = Box<Result<Bool, FireTVError>?>(nil)
+        await run([{ done in p.isMimeTypeSupported("video/mp4") { first.value = $0; done() } }])
+        await run([{ done in p.isMimeTypeSupported("video/mp4") { second.value = $0; done() } }])
+        #expect(first.value == .failure(.refused))
+        #expect(second.value == .success(true))
     }
 
     @Test func rejectedHandshakeFailsQueuedCalls() async throws {

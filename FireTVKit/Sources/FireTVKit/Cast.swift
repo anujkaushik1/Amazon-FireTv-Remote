@@ -8,9 +8,10 @@ public enum CastState: Int32, Sendable { case noMedia = 0, preparing, readyToPla
 public struct CastStatus: Sendable, Equatable {
     public var state: CastState
     public var condition: Int32
-    public var mute: Bool
-    public var volume: Double
-    public init(state: CastState, condition: Int32, mute: Bool, volume: Double) {
+    /// Nil when the TV leaves the field out (current Fire OS does): ask `getVolume`/`isMute` for it.
+    public var mute: Bool?
+    public var volume: Double?
+    public init(state: CastState, condition: Int32, mute: Bool? = nil, volume: Double? = nil) {
         self.state = state
         self.condition = condition
         self.mute = mute
@@ -62,12 +63,14 @@ public final class CastPlayer: @unchecked Sendable {
         case void(@Sendable (Result<Void, FireTVError>) -> Void)
         case i64(@Sendable (Result<Int64, FireTVError>) -> Void)
         case status(@Sendable (Result<CastStatus, FireTVError>) -> Void)
+        case bool(@Sendable (Result<Bool, FireTVError>) -> Void)
 
         var kind: Thrift.Kind {
             switch self {
             case .void: .void
             case .i64: .i64
             case .status: .status
+            case .bool: .bool
             }
         }
 
@@ -76,6 +79,7 @@ public final class CastPlayer: @unchecked Sendable {
             case .void(let d): d(.failure(e))
             case .i64(let d): d(.failure(e))
             case .status(let d): d(.failure(e))
+            case .bool(let d): d(.failure(e))
             }
         }
 
@@ -84,6 +88,10 @@ public final class CastPlayer: @unchecked Sendable {
             case (.void(let d), .void): d(.success(()))
             case (.i64(let d), .i64(let v)): d(.success(v))
             case (.status(let d), .status(let s)): d(.success(s))
+            case (.bool(let d), .bool(let v)): d(.success(v))
+            // The player threw (`SimplePlayerException` or `TApplicationException`). Current Fire OS throws
+            // from setMediaSource and play even when audio then plays, so callers confirm with `status`.
+            case (_, .exception): fail(.refused)
             default: fail(.badResponse)
             }
         }
@@ -134,6 +142,11 @@ public final class CastPlayer: @unchecked Sendable {
     public func status(_ done: @escaping @Sendable (Result<CastStatus, FireTVError>) -> Void) { submit(Thrift.getStatusCall, Thrift.nGetStatus, .status(done)) }
     public func position(_ done: @escaping @Sendable (Result<Int64, FireTVError>) -> Void) { submit(Thrift.getPositionCall, Thrift.nGetPosition, .i64(done)) }
     public func duration(_ done: @escaping @Sendable (Result<Int64, FireTVError>) -> Void) { submit(Thrift.getDurationCall, Thrift.nGetDuration, .i64(done)) }
+
+    /// The TV's answer for one MIME type. Current Fire OS answers true only for audio.
+    public func isMimeTypeSupported(_ mimeType: String, _ done: @escaping @Sendable (Result<Bool, FireTVError>) -> Void) {
+        submit(Thrift.isMimeTypeSupported(mimeType), Thrift.nIsMimeTypeSupported, .bool(done))
+    }
 
     public func setVolume(_ volume: Double, _ done: @escaping @Sendable (Result<Void, FireTVError>) -> Void) {
         submit(Thrift.setVolume(volume), Thrift.nSetVolume, .void(done))
@@ -195,7 +208,7 @@ public final class CastPlayer: @unchecked Sendable {
         guard port != 0, let p = NWEndpoint.Port(rawValue: port) else { teardown(.unreachable); return }
         gen &+= 1
         let g = gen
-        let c = NWConnection(host: NWEndpoint.Host(host), port: p, using: FireTVLink.parameters(tls: false, queue: q))
+        let c = NWConnection(host: NWEndpoint.Host(host), port: p, using: FireTVLink.parameters(tls: false, queue: q, host: host))
         conn = c
         phase = .connecting
         rx.removeAll(keepingCapacity: true)
@@ -397,10 +410,10 @@ enum Thrift {
     /// Buffered bytes allowed without a complete reply.
     static let maxPending = 2 << 20
 
-    enum Kind: Sendable { case void, i64, status }
+    enum Kind: Sendable { case void, i64, status, bool }
     /// `exception`: a `SimplePlayerException` or a `TApplicationException`.
     /// `missing`: a well-formed reply without a usable success value.
-    enum Outcome: Sendable, Equatable { case void, i64(Int64), status(CastStatus), exception, missing }
+    enum Outcome: Sendable, Equatable { case void, i64(Int64), status(CastStatus), bool(Bool), exception, missing }
     /// `used` in `.reply` is the byte count of the message.
     enum Parse: Sendable, Equatable { case need, malformed, reply(Outcome, Int) }
     enum Stop: Error { case need, malformed }
@@ -414,6 +427,7 @@ enum Thrift {
     static let nGetPosition = Array("getPosition".utf8)
     static let nGetDuration = Array("getDuration".utf8)
     static let nSetVolume = Array("setVolume".utf8)
+    static let nIsMimeTypeSupported = Array("isMimeTypeSupported".utf8)
 
     static let playCall = empty(nPlay)
     static let pauseCall = empty(nPause)
@@ -477,6 +491,18 @@ enum Thrift {
         put32(&b, relative ? 1 : 0)
         b.append(contentsOf: [10, 0, 2])
         put64(&b, UInt64(bitPattern: milliseconds))
+        b.append(0)
+        return Data(b)
+    }
+
+    /// Nil when the type is longer than `maxString`.
+    static func isMimeTypeSupported(_ mime: String) -> Data? {
+        let m = mime.utf8
+        guard m.count <= maxString else { return nil }
+        var b = message(nIsMimeTypeSupported, extra: 8 + m.count)
+        b.append(contentsOf: [11, 0, 1])
+        put32(&b, UInt32(m.count))
+        b.append(contentsOf: m)
         b.append(0)
         return Data(b)
     }
@@ -641,6 +667,8 @@ enum Thrift {
                     out = .i64(Int64(bitPattern: try u64()))
                 } else if id == 0 && t == 12 && kind == .status {
                     out = try status()
+                } else if id == 0 && t == 2 && kind == .bool {
+                    out = .bool(try u8() != 0)
                 } else if id == 1 && t == 12 {
                     threw = true
                     try skipFields(2)
@@ -654,8 +682,8 @@ enum Thrift {
         mutating func status() throws(Stop) -> Outcome {
             var state: Int32?
             var condition: Int32 = 0
-            var mute = false
-            var volume = 0.0
+            var mute: Bool?
+            var volume: Double?
             while true {
                 let t = try u8()
                 if t == 0 { break }

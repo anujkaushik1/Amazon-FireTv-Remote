@@ -259,7 +259,7 @@ public final class FireTVLink: @unchecked Sendable {
         retry = nil
         gen &+= 1
         let g = gen
-        let c = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: apiPort)!, using: Self.parameters(tls: true, queue: q))
+        let c = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: apiPort)!, using: Self.parameters(tls: true, queue: q, host: host))
         conn = c
         ready = false
         rx.removeAll(keepingCapacity: true)
@@ -455,7 +455,7 @@ public final class FireTVLink: @unchecked Sendable {
 
     private func sendWake(_ done: (@Sendable (Bool) -> Void)?) {
         lastWake = Self.now()
-        let c = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: wakePort)!, using: Self.parameters(tls: false, queue: q))
+        let c = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: wakePort)!, using: Self.parameters(tls: false, queue: q, host: host))
         let request = Data("POST /apps/FireTVRemote HTTP/1.1\r\nHost: \(host):\(wakePort)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
         let once = Once()
         let finish: @Sendable (Bool) -> Void = { ok in
@@ -484,7 +484,8 @@ public final class FireTVLink: @unchecked Sendable {
         q.asyncAfter(deadline: .now() + 2) { finish(false) }
     }
 
-    static func parameters(tls: Bool, queue: DispatchQueue) -> NWParameters {
+    /// `host` binds the connection to the LAN interface that holds it (see `LAN.interface(for:)`).
+    static func parameters(tls: Bool, queue: DispatchQueue, host: String) -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = 2
@@ -506,6 +507,7 @@ public final class FireTVLink: @unchecked Sendable {
         }
         p.serviceClass = .responsiveData
         p.prohibitedInterfaceTypes = [.cellular]
+        p.requiredInterface = LAN.interface(for: host)
         p.preferNoProxies = true
         return p
     }

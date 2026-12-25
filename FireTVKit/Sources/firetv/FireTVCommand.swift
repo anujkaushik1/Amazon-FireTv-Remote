@@ -88,8 +88,9 @@ struct FireTVCommand {
             let t0 = DispatchTime.now().uptimeNanoseconds
             let r = await wait { p.setMedia(url: url, mimeType: mime, title: title, autoPlay: true, $0) }
             print("setMediaSource: \(text(r)) (\(ms(since: t0)), incl. connect and handshake)")
-            guard case .success = r else { return false }
+            // Poll even after an error: a real Fire TV can throw from setMediaSource and still play.
             var ok = true
+            if case .failure = r { ok = false }
             for _ in 0..<3 {
                 try? await Task.sleep(for: .seconds(1))
                 ok = await printStatus(p) && ok
@@ -144,7 +145,7 @@ struct FireTVCommand {
 
     static func text<T>(_ r: Result<T, FireTVError>) -> String {
         switch r {
-        case .success(let s as CastStatus): "\(s.state) condition=\(s.condition) mute=\(s.mute) volume=\(s.volume)"
+        case .success(let s as CastStatus): "\(s.state) condition=\(s.condition) mute=\(s.mute.map(String.init) ?? "-") volume=\(s.volume.map { String($0) } ?? "-")"
         case .success(let v): v is Void ? "OK" : "\(v)"
         case .failure(let e): "error \(e)"
         }

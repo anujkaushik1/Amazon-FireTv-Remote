@@ -42,7 +42,8 @@ public struct FireTVApp: Sendable, Hashable, Identifiable {
 }
 
 public enum FireTVError: Error, Sendable, Equatable {
-    case unreachable, unauthorized, timeout, cancelled, badResponse
+    /// `refused`: the TV's cast player threw an exception for the call.
+    case unreachable, unauthorized, timeout, cancelled, badResponse, refused
     case http(Int)
 }
 

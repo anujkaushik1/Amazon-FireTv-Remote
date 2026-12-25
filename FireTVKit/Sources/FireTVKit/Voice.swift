@@ -24,7 +24,7 @@ public final class VoiceStream: @unchecked Sendable {
             var headers = [("x-api-key", FireTVLink.apiKey)]
             if let token { headers.append(("x-client-token", token)) }
             ws.setAdditionalHeaders(headers)
-            let p = FireTVLink.parameters(tls: true, queue: self.q)
+            let p = FireTVLink.parameters(tls: true, queue: self.q, host: host)
             p.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
             let c = NWConnection(to: .url(url), using: p)
             self.conn = c

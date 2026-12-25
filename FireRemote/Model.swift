@@ -454,6 +454,7 @@ final class Model {
         case .unauthorized: return "the TV refused this phone"
         case .cancelled: return "cancelled"
         case .badResponse: return "unexpected reply from the TV"
+        case .refused: return "the TV's player refused it"
         case .http(let code): return "HTTP \(code)"
         }
     }

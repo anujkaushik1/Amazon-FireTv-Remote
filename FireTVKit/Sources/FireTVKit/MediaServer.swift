@@ -154,31 +154,7 @@ public final class MediaServer: @unchecked Sendable {
     }
 
     /// The phone's IPv4 address on the interface that can reach `peer` (same subnet), else the Wi-Fi (en0) IPv4, else nil.
-    public static func localIPv4(reaching peer: String) -> String? {
-        var target = in_addr()
-        let havePeer = inet_pton(AF_INET, peer, &target) == 1
-        let peerHost = UInt32(bigEndian: target.s_addr)
-        var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { return nil }
-        defer { freeifaddrs(list) }
-        var best: (ip: String, mask: UInt32)?
-        var wifi: String?
-        var p: UnsafeMutablePointer<ifaddrs>? = first
-        while let cur = p {
-            p = cur.pointee.ifa_next
-            let flags = Int32(bitPattern: cur.pointee.ifa_flags)
-            guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
-                  let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) else { continue }
-            let addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-            guard let ip = ipString(addr) else { continue }
-            if wifi == nil, String(cString: cur.pointee.ifa_name) == "en0" { wifi = ip }
-            guard havePeer, let nm = cur.pointee.ifa_netmask else { continue }
-            let mask = UInt32(bigEndian: nm.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr })
-            let host = UInt32(bigEndian: addr.s_addr)
-            if mask != 0, host & mask == peerHost & mask, mask > (best?.mask ?? 0) { best = (ip, mask) }
-        }
-        return best?.ip ?? wifi
-    }
+    public static func localIPv4(reaching peer: String) -> String? { LAN.localIPv4(reaching: peer) }
 
     // MARK: Internals
 
@@ -213,14 +189,6 @@ public final class MediaServer: @unchecked Sendable {
             result = r
             sem.signal()
         }
-    }
-
-    private static func ipString(_ addr: in_addr) -> String? {
-        var a = addr
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        let ok = buf.withUnsafeMutableBufferPointer { inet_ntop(AF_INET, &a, $0.baseAddress, socklen_t(INET_ADDRSTRLEN)) != nil }
-        guard ok else { return nil }
-        return buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 
     static func hex(_ v: UInt64) -> String {

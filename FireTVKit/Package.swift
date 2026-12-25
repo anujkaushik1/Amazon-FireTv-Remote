@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "firetv", targets: ["firetv"]),
     ],
     targets: [
-        .target(name: "FireTVKit", swiftSettings: [.unsafeFlags(["-Ounchecked", "-wmo"], .when(configuration: .release))]),
+        .target(name: "FireTVKit"),
         .executableTarget(name: "firetv", dependencies: ["FireTVKit"]),
         .testTarget(name: "FireTVKitTests", dependencies: ["FireTVKit"]),
     ]

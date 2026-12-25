@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Fire Remote finds and controls the Fire TV on your Wi‑Fi network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_amzn-wplay._tcp</string>
+	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Fire Remote sends your voice to the Fire TV for voice search.</string>
+</dict>
+</plist>

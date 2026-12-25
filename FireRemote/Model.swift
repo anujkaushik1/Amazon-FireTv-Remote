@@ -1,0 +1,362 @@
+import AVFoundation
+import FireTVKit
+import Foundation
+import Observation
+import Security
+
+enum Pairing: Equatable {
+    case none, connecting, needsPIN, verifying, ready
+    case failed(String)
+}
+
+@MainActor @Observable
+final class Model {
+    private(set) var device: FireTVDevice?
+    private(set) var linkState: LinkState = .idle
+    private(set) var pairing: Pairing = .none
+    private(set) var pinError: String?
+    private(set) var banner: String?
+    private(set) var apps: [FireTVApp] = []
+    private(set) var appsLoading = false
+    private(set) var listening = false
+    var touchpad: Bool { didSet { UserDefaults.standard.set(touchpad, forKey: "touchpad") } }
+    var volumeButtons: Bool {
+        didSet {
+            UserDefaults.standard.set(volumeButtons, forKey: "volumeButtons")
+            if volumeButtons && active { hardware.activate() } else { hardware.deactivate() }
+        }
+    }
+
+    @ObservationIgnored private(set) var link: FireTVLink?
+    @ObservationIgnored private var token: String?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var bannerTask: Task<Void, Never>?
+    @ObservationIgnored private var rediscovering = false
+    @ObservationIgnored private var voice: VoiceStream?
+    @ObservationIgnored private let mic = MicCapture()
+    @ObservationIgnored let hardware = HardwareVolume()
+    @ObservationIgnored private var active = true
+
+    init() {
+        let d = UserDefaults.standard
+        touchpad = d.bool(forKey: "touchpad")
+        volumeButtons = d.object(forKey: "volumeButtons") as? Bool ?? true
+        if let data = d.data(forKey: "device"), let dev = try? JSONDecoder().decode(FireTVDevice.self, from: data) {
+            device = dev
+            token = Keychain.get(dev.id)
+            if let cached = d.data(forKey: "apps." + dev.id), let list = try? JSONDecoder().decode([CachedApp].self, from: cached) {
+                apps = list.map { FireTVApp(id: $0.id, name: $0.name, iconURL: $0.icon) }
+            }
+            connect(dev)
+            pairing = token == nil ? .needsPIN : .ready
+        }
+        hardware.onStep = { [weak self] up in self?.volumeStep(up) }
+        #if DEBUG
+        selfTest()
+        #endif
+    }
+
+    #if DEBUG
+    /// Debug-only launch hook: -selftest-host <ip> [-selftest-pin <pin>] [-selftest-keys a,b,c]
+    private func selfTest() {
+        let d = UserDefaults.standard
+        guard let host = d.string(forKey: "selftest-host") else { return }
+        let pin = d.string(forKey: "selftest-pin")
+        let keys = (d.string(forKey: "selftest-keys") ?? "").split(separator: ",").compactMap { RemoteKey(rawValue: String($0)) }
+        Task {
+            Keychain.delete("ip:" + host)
+            self.choose(FireTVDevice(id: "ip:" + host, name: host, host: host))
+            while self.pairing == .connecting { try? await Task.sleep(for: .milliseconds(50)) }
+            if let pin { self.verify(pin) }
+            while self.pairing == .verifying { try? await Task.sleep(for: .milliseconds(50)) }
+            print("SELFTEST pairing=\(self.pairing)")
+            for k in keys { self.press(k) }
+            self.syncText(old: "", new: "hi")
+            self.syncText(old: "hi", new: "hey")
+            try? await Task.sleep(for: .milliseconds(800))
+            print("SELFTEST link=\(self.linkState) apps=\(self.apps.count) pending=\(self.link?.pendingCount ?? -1)")
+        }
+    }
+    #endif
+
+    // MARK: Commands (main thread, no awaits, no observable writes)
+
+    func press(_ k: RemoteKey) { link?.press(k) }
+    func tick(_ k: RemoteKey) -> Bool { link?.pressIfIdle(k) ?? false }
+    func hold(_ k: RemoteKey, _ phase: KeyPhase) { link?.hold(k, phase) }
+    func playPause() { link?.playPause() }
+    func scan(_ d: ScanDirection) { link?.scan(d) }
+    func openApp(_ app: FireTVApp) { link?.openApp(app.id) }
+    func openSettings() { link?.openSettings() }
+
+    private func volumeStep(_ up: Bool) {
+        guard pairing == .ready, let link else { return }
+        if link.pendingCount < 3 { link.press(up ? .volumeUp : .volumeDown) }
+    }
+
+    /// Sends the edit from `old` to `new` as backspaces plus appended text.
+    func syncText(old: String, new: String) {
+        guard let link else { return }
+        let a = Array(old), b = Array(new)
+        var p = 0
+        while p < a.count && p < b.count && a[p] == b[p] { p += 1 }
+        for _ in 0..<(a.count - p) { link.press(.backspace) }
+        if p < b.count { link.type(String(b[p...])) }
+    }
+
+    // MARK: Devices and pairing
+
+    func choose(_ dev: FireTVDevice) {
+        generation += 1
+        device = dev
+        pinError = nil
+        if let data = try? JSONEncoder().encode(dev) { UserDefaults.standard.set(data, forKey: "device") }
+        token = Keychain.get(dev.id)
+        apps = []
+        connect(dev)
+        if token != nil { pairing = .ready; loadApps() } else { requestPIN() }
+    }
+
+    func requestPIN() {
+        guard let link else { return }
+        pairing = .connecting
+        pinError = nil
+        let g = generation
+        link.wake()
+        link.showPIN(friendlyName: "Fire Remote") { [weak self] r in
+            Task { @MainActor in
+                guard let self, g == self.generation else { return }
+                switch r {
+                case .success: self.pairing = .needsPIN
+                case .failure(let e): self.pairing = .failed(Self.message(e))
+                }
+            }
+        }
+    }
+
+    func verify(_ pin: String) {
+        guard let link, let dev = device, pairing != .verifying else { return }
+        pairing = .verifying
+        pinError = nil
+        let g = generation
+        link.verifyPIN(pin) { [weak self] r in
+            Task { @MainActor in
+                guard let self, g == self.generation else { return }
+                switch r {
+                case .success(let t):
+                    Keychain.set(t, for: dev.id)
+                    self.token = t
+                    self.pairing = .ready
+                    self.loadApps()
+                case .failure(.unauthorized), .failure(.http), .failure(.badResponse):
+                    self.pairing = .needsPIN
+                    self.pinError = "That PIN did not work. Check the TV and try again."
+                case .failure(let e):
+                    self.pairing = .failed(Self.message(e))
+                }
+            }
+        }
+    }
+
+    func unpair() {
+        guard let dev = device else { return }
+        Keychain.delete(dev.id)
+        token = nil
+        link?.setToken(nil)
+        pairing = .needsPIN
+    }
+
+    private func connect(_ dev: FireTVDevice) {
+        link?.stop()
+        let g = generation
+        let l = FireTVLink(host: dev.host, token: token) { [weak self] event in
+            Task { @MainActor in
+                guard let self, g == self.generation else { return }
+                self.handle(event)
+            }
+        }
+        link = l
+        linkState = .idle
+        if active { l.start() }
+    }
+
+    private func handle(_ e: LinkEvent) {
+        switch e {
+        case .state(let s):
+            linkState = s
+            if s == .unreachable { rediscover() }
+        case .unauthorized:
+            guard pairing == .ready else { return }
+            unpair()
+            flash("The TV asked to pair again.")
+        case .rejected(let code):
+            flash("The TV refused that command (\(code)).")
+        }
+    }
+
+    /// The TV's address can change (DHCP). Find it again by its Bonjour ID.
+    private func rediscover() {
+        guard !rediscovering, let dev = device, !dev.id.hasPrefix("ip:") else { return }
+        rediscovering = true
+        let g = generation
+        Task {
+            let found: FireTVDevice? = await withTaskGroup(of: FireTVDevice?.self) { group in
+                group.addTask {
+                    for await e in FireTVDiscovery.events() { if case .found(let d) = e, d.id == dev.id { return d } }
+                    return nil
+                }
+                group.addTask { try? await Task.sleep(for: .seconds(6)); return nil }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+            guard g == self.generation else { return }
+            self.rediscovering = false
+            if let found, found.host != dev.host {
+                var d = dev
+                d.host = found.host
+                self.device = d
+                if let data = try? JSONEncoder().encode(d) { UserDefaults.standard.set(data, forKey: "device") }
+                self.connect(d)
+            }
+        }
+    }
+
+    // MARK: Apps
+
+    func loadApps() {
+        guard let link, let dev = device, pairing == .ready, !appsLoading else { return }
+        appsLoading = true
+        let g = generation
+        link.apps { [weak self] r in
+            Task { @MainActor in
+                guard let self, g == self.generation else { return }
+                self.appsLoading = false
+                switch r {
+                case .success(let list):
+                    self.apps = list
+                    let cached = list.map { CachedApp(id: $0.id, name: $0.name, icon: $0.iconURL) }
+                    if let data = try? JSONEncoder().encode(cached) { UserDefaults.standard.set(data, forKey: "apps." + dev.id) }
+                case .failure(let e):
+                    self.flash("Could not load apps (\(Self.message(e))).")
+                }
+            }
+        }
+    }
+
+    // MARK: Voice
+
+    func voiceDown() {
+        guard let link, let dev = device, pairing == .ready, !listening else { return }
+        switch AVAudioApplication.shared.recordPermission {
+        case .undetermined:
+            AVAudioApplication.requestRecordPermission { _ in }
+            return
+        case .denied:
+            flash("Allow the microphone in Settings → Fire Remote.")
+            return
+        default:
+            break
+        }
+        hardware.deactivate()
+        let stream = VoiceStream()
+        do {
+            try mic.start { stream.send($0) }
+        } catch {
+            if volumeButtons && active { hardware.activate() }
+            flash("The microphone is not available.")
+            return
+        }
+        voice = stream
+        listening = true
+        let host = dev.host, t = token, g = generation
+        link.voice(start: true) { [weak self] r in
+            Task { @MainActor in
+                guard let self, g == self.generation else { return }
+                switch r {
+                case .success: stream.open(host: host, token: t)
+                case .failure(let e):
+                    self.voiceUp()
+                    self.flash("Voice did not start (\(Self.message(e))).")
+                }
+            }
+        }
+    }
+
+    func voiceUp() {
+        guard listening else { return }
+        listening = false
+        mic.stop()
+        voice?.close()
+        voice = nil
+        link?.voice(start: false) { _ in }
+        if volumeButtons && active { hardware.activate() }
+    }
+
+    // MARK: Lifecycle
+
+    func scene(active: Bool) {
+        self.active = active
+        if active {
+            link?.start()
+            if volumeButtons { hardware.activate() }
+        } else {
+            voiceUp()
+            hardware.deactivate()
+            link?.stop()
+        }
+    }
+
+    func flash(_ text: String) {
+        banner = text
+        bannerTask?.cancel()
+        bannerTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            self?.banner = nil
+        }
+    }
+
+    static func message(_ e: FireTVError) -> String {
+        switch e {
+        case .unreachable, .timeout: return "the TV did not answer. Check that it is on and on the same Wi‑Fi"
+        case .unauthorized: return "the TV refused this phone"
+        case .cancelled: return "cancelled"
+        case .badResponse: return "unexpected reply from the TV"
+        case .http(let code): return "HTTP \(code)"
+        }
+    }
+}
+
+private struct CachedApp: Codable {
+    let id: String
+    let name: String
+    let icon: URL?
+}
+
+enum Keychain {
+    private static let service = "FireRemote.token"
+
+    static func get(_ account: String) -> String? {
+        var out: CFTypeRef?
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: account, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func set(_ value: String, for account: String) {
+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+        let data = Data(value.utf8)
+        if SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
+            var add = base
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+
+    static func delete(_ account: String) {
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account] as CFDictionary)
+    }
+}
